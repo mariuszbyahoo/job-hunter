@@ -1,0 +1,447 @@
+"""Offline unit tests for DomInspector, FormPlanner, and FormExecutor."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from src.browser.dom_inspector import DomInspector
+from src.browser.form_executor import FormExecutor
+from src.browser.form_planner import FormPlanner, PlanningError
+from src.models import (
+    CandidateContext,
+    CandidateProfile,
+    ControlMetadata,
+    ControlOption,
+    Opportunity,
+)
+from src.schemas import FormAction, OpportunityEvaluation
+
+
+def _make_control(
+    field_id: str,
+    *,
+    frame_idx: int = 0,
+    tag: str = "input",
+    control_type: str = "text",
+    role: str = "",
+    label: str = "Name",
+    current_value: str = "",
+) -> ControlMetadata:
+    return ControlMetadata(
+        field_id=field_id,
+        frame_idx=frame_idx,
+        frame_url=f"https://example.com/frame/{frame_idx}",
+        tag=tag,
+        role=role,
+        control_type=control_type,
+        name=field_id,
+        element_id=field_id,
+        label=label,
+        placeholder="",
+        required=True,
+        current_value=current_value,
+        options=(ControlOption(value="eu", label="Remote EU"),) if tag == "select" else (),
+    )
+
+
+class _FakeLocator:
+    def __init__(
+        self,
+        *,
+        count_value: int = 1,
+        visible: bool = True,
+        inner_text_value: str = "",
+        attrs: dict[str, str] | None = None,
+        fail_select_label: bool = False,
+        fail_fill: bool = False,
+    ) -> None:
+        self._count = count_value
+        self._visible = visible
+        self._inner_text = inner_text_value
+        self._attrs = attrs or {}
+        self._fail_select_label = fail_select_label
+        self._fail_fill = fail_fill
+        self.calls: list[tuple[str, object]] = []
+
+    @property
+    def first(self) -> _FakeLocator:
+        return self
+
+    def count(self) -> int:
+        return self._count
+
+    def nth(self, idx: int) -> _FakeLocator:
+        del idx
+        return self
+
+    def is_visible(self) -> bool:
+        return self._visible
+
+    def inner_text(self) -> str:
+        return self._inner_text
+
+    def get_attribute(self, name: str) -> str | None:
+        return self._attrs.get(name)
+
+    def fill(self, value: str) -> None:
+        if self._fail_fill:
+            raise RuntimeError("Element not editable")
+        self.calls.append(("fill", value))
+
+    def select_option(self, *, label: str | None = None, value: str | None = None) -> None:
+        if label is not None and self._fail_select_label:
+            raise RuntimeError("Label not found")
+        self.calls.append(("select_option", label if label is not None else value))
+
+    def click(self) -> None:
+        self.calls.append(("click", None))
+
+    def set_input_files(self, path: str) -> None:
+        self.calls.append(("set_input_files", path))
+
+    def filter(self, *, has_text: str) -> _FakeLocator:
+        del has_text
+        return self
+
+
+class _FakeFrameOrPage:
+    def __init__(
+        self,
+        *,
+        locators: dict[str, _FakeLocator] | None = None,
+        role_locators: dict[tuple[str, str], _FakeLocator] | None = None,
+    ) -> None:
+        self._locators = locators or {}
+        self._role_locators = role_locators or {}
+        self.waits: list[int] = []
+
+    def locator(self, selector: str) -> _FakeLocator:
+        return self._locators.get(selector, _FakeLocator(count_value=0, visible=False))
+
+    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _FakeLocator:
+        del exact
+        return self._role_locators.get(
+            (role, name),
+            _FakeLocator(count_value=0, visible=False),
+        )
+
+    def wait_for_timeout(self, ms: int) -> None:
+        self.waits.append(ms)
+
+
+class TestDomInspector(unittest.TestCase):
+    def test_collects_controls_across_frames_and_skips_inaccessible_frame(self) -> None:
+        class _GoodFrame:
+            url = "https://example.com/main"
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            def evaluate(self, _script, _arg):
+                return self._payload
+
+        class _CrossOriginFrame:
+            url = "https://blocked.example.com/embed"
+
+            def evaluate(self, _script, _arg):
+                raise RuntimeError("Blocked a frame with origin")
+
+        frame0 = _GoodFrame(
+            [
+                {
+                    "field_id": "f_0",
+                    "frame_idx": 0,
+                    "frame_url": "https://example.com/main",
+                    "tag": "input",
+                    "role": "",
+                    "type": "text",
+                    "name": "email",
+                    "id": "email",
+                    "label": "Email",
+                    "placeholder": "",
+                    "required": True,
+                    "current_value": "",
+                }
+            ]
+        )
+        frame1 = _CrossOriginFrame()
+        frame2 = _GoodFrame(
+            [
+                {
+                    "field_id": "f_1",
+                    "frame_idx": 2,
+                    "frame_url": "https://ats.example.com/form",
+                    "tag": "input",
+                    "role": "",
+                    "type": "file",
+                    "name": "resume",
+                    "id": "resume",
+                    "label": "CV",
+                    "placeholder": "",
+                    "required": False,
+                    "is_hidden_file_input": True,
+                    "current_value": "",
+                }
+            ]
+        )
+        fake_page = SimpleNamespace(frames=[frame0, frame1, frame2])
+
+        controls, frame_map = DomInspector().collect_controls(fake_page)  # type: ignore[arg-type]
+
+        self.assertEqual(len(controls), 2)
+        self.assertEqual([c.field_id for c in controls], ["f_0", "f_1"])
+        self.assertEqual(controls[1].frame_idx, 2)
+        self.assertTrue(controls[1].is_hidden_file_input)
+        self.assertEqual(set(frame_map.keys()), {0, 1, 2})
+
+
+class TestFormPlanner(unittest.TestCase):
+    def _sample_inputs(self):
+        ctx = CandidateContext(
+            profile=CandidateProfile(full_name="Alex Rivera", email="alex@example.com"),
+            resume_text="Senior Python and .NET developer.",
+            cv_pdf_path=Path("Alex_Resume.pdf"),
+        )
+        opp = Opportunity(
+            id="opp_1",
+            title="Backend Engineer",
+            organization="Northstar",
+            apply_url="https://example.com/apply",
+            opportunity_description="Build Python APIs.",
+        )
+        evaluation = OpportunityEvaluation(
+            fit_score=85,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Strong fit.",
+            matched_skills=["Python"],
+            missing_or_unclear=[],
+            tailored_pitch_points=["Experienced backend developer."],
+        )
+        controls = [_make_control("f_0", label="Full Name")]
+        return ctx, opp, evaluation, controls
+
+    def test_plan_step_parses_structured_step_plan(self) -> None:
+        ctx, opp, evaluation, controls = self._sample_inputs()
+        plan_json = json.dumps(
+            {
+                "actions": [
+                    {
+                        "field_id": "f_0",
+                        "action": "fill",
+                        "value": "Alex Rivera",
+                        "reasoning": "From candidate profile.",
+                    }
+                ],
+                "status_message": "Filled candidate name.",
+            }
+        )
+        stub_client = SimpleNamespace(
+            models=SimpleNamespace(
+                generate_content=lambda **_kw: SimpleNamespace(text=plan_json)
+            )
+        )
+        planner = FormPlanner(stub_client)  # type: ignore[arg-type]
+        plan = planner.plan_step(
+            screenshot_bytes=b"\x89PNG\r\n\x1a\n",
+            controls=controls,
+            candidate_context=ctx,
+            opportunity=opp,
+            evaluation=evaluation,
+            previous_steps=("Step 1: fill(f_0)",),
+        )
+        self.assertEqual(len(plan.actions), 1)
+        self.assertEqual(plan.actions[0].value, "Alex Rivera")
+        self.assertEqual(plan.status_message, "Filled candidate name.")
+
+    def test_plan_step_raises_planning_error_on_api_empty_or_invalid_json(self) -> None:
+        ctx, opp, evaluation, controls = self._sample_inputs()
+
+        def _raise(**_kw):
+            raise RuntimeError("API failure")
+
+        for stub in (
+            SimpleNamespace(models=SimpleNamespace(generate_content=_raise)),
+            SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_kw: SimpleNamespace(text=""))),
+            SimpleNamespace(models=SimpleNamespace(generate_content=lambda **_kw: SimpleNamespace(text="{bad"))),
+        ):
+            planner = FormPlanner(stub)  # type: ignore[arg-type]
+            with self.assertRaises(PlanningError):
+                planner.plan_step(
+                    screenshot_bytes=b"png",
+                    controls=controls,
+                    candidate_context=ctx,
+                    opportunity=opp,
+                    evaluation=evaluation,
+                )
+
+
+class TestFormExecutor(unittest.TestCase):
+    def test_executes_fill_select_click_pick_option_and_upload_cv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cv_pdf = Path(tmp_dir) / "CV.pdf"
+            cv_pdf.write_bytes(b"%PDF")
+
+            fill_loc = _FakeLocator()
+            select_loc = _FakeLocator(fail_select_label=True)
+            dropdown_loc = _FakeLocator()
+            file_loc = _FakeLocator()
+            option_loc = _FakeLocator()
+
+            iframe = _FakeFrameOrPage(
+                locators={
+                    '[data-ai-field-id="f_0"]': fill_loc,
+                    '[data-ai-field-id="f_1"]': select_loc,
+                    '[data-ai-field-id="f_2"]': dropdown_loc,
+                    '[data-ai-field-id="f_3"]': file_loc,
+                },
+                role_locators={("option", "Remote EU"): option_loc},
+            )
+            page = _FakeFrameOrPage()
+
+            controls = [
+                _make_control("f_0", frame_idx=1, label="Full Name"),
+                _make_control("f_1", frame_idx=1, tag="select", control_type="select", label="Region"),
+                _make_control("f_2", frame_idx=1, tag="button", control_type="custom_dropdown", role="combobox", label="Work Mode"),
+                _make_control("f_3", frame_idx=1, tag="input", control_type="file", label="Resume"),
+            ]
+            actions = [
+                FormAction(field_id="f_0", action="fill", value="Alex Rivera", reasoning="Name"),
+                FormAction(field_id="f_1", action="select", value="eu", reasoning="Region"),
+                FormAction(field_id="f_2", action="click", value=None, reasoning="Open dropdown"),
+                FormAction(field_id="f_2", action="pick_option", value="Remote EU", reasoning="Select option"),
+                FormAction(field_id="f_3", action="upload_cv", value=None, reasoning="Attach CV"),
+            ]
+
+            executor = FormExecutor(action_wait_ms=10, navigation_wait_ms=20)
+            result = executor.execute(
+                page=page,  # type: ignore[arg-type]
+                frame_map={1: iframe},  # type: ignore[dict-item]
+                controls=controls,
+                actions=actions,
+                cv_pdf_path=cv_pdf,
+                status_message="Filled form",
+            )
+
+            self.assertFalse(result.should_stop)
+            self.assertEqual(fill_loc.calls, [("fill", "Alex Rivera")])
+            self.assertEqual(select_loc.calls, [("select_option", "eu")])
+            self.assertEqual(dropdown_loc.calls, [("click", None)])
+            self.assertEqual(option_loc.calls, [("click", None)])
+            self.assertEqual(file_loc.calls, [("set_input_files", str(cv_pdf.resolve()))])
+            self.assertEqual(len(result.executed_actions), 5)
+
+    def test_guardrail_blocks_submit_click_and_unsafe_next_button(self) -> None:
+        submit_loc = _FakeLocator()
+        page = _FakeFrameOrPage(locators={'[data-ai-field-id="f_0"]': submit_loc})
+        submit_control = _make_control(
+            "f_0",
+            tag="button",
+            control_type="button",
+            label="Wyślij aplikację",
+            current_value="Wyślij aplikację",
+        )
+        executor = FormExecutor(action_wait_ms=0, navigation_wait_ms=0)
+
+        res = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[submit_control],
+            actions=[FormAction(field_id="f_0", action="click", reasoning="Submit")],
+            cv_pdf_path=None,
+        )
+        self.assertTrue(res.should_stop)
+        self.assertTrue(res.guardrail_triggered)
+        self.assertEqual(submit_loc.calls, [])
+
+    def test_click_next_advances_safe_button_and_handles_missing_next(self) -> None:
+        next_loc = _FakeLocator(inner_text_value="Continue")
+        page = _FakeFrameOrPage(role_locators={("button", "Continue"): next_loc})
+        executor = FormExecutor(action_wait_ms=0, navigation_wait_ms=15)
+
+        res = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[],
+            actions=[FormAction(action="click_next", reasoning="Next step")],
+            cv_pdf_path=None,
+        )
+        self.assertFalse(res.should_stop)
+        self.assertEqual(next_loc.calls, [("click", None)])
+        self.assertEqual(page.waits, [15])
+
+        empty_page = _FakeFrameOrPage()
+        missing_res = executor.execute(
+            page=empty_page,  # type: ignore[arg-type]
+            frame_map={0: empty_page},  # type: ignore[dict-item]
+            controls=[],
+            actions=[FormAction(action="click_next", reasoning="Next step")],
+            cv_pdf_path=None,
+        )
+        self.assertTrue(missing_res.should_stop)
+
+    def test_stops_gracefully_for_empty_actions_stop_for_user_and_missing_cv(self) -> None:
+        executor = FormExecutor(action_wait_ms=0, navigation_wait_ms=0)
+        page = _FakeFrameOrPage(locators={'[data-ai-field-id="f_0"]': _FakeLocator()})
+
+        empty_res = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[],
+            actions=[],
+            cv_pdf_path=None,
+        )
+        self.assertTrue(empty_res.should_stop)
+
+        stop_res = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[],
+            actions=[FormAction(action="stop_for_user", reasoning="CAPTCHA detected")],
+            cv_pdf_path=None,
+        )
+        self.assertTrue(stop_res.should_stop)
+        self.assertIn("CAPTCHA", stop_res.reason)
+
+        file_control = _make_control("f_0", tag="input", control_type="file", label="CV")
+        missing_cv_res = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[file_control],
+            actions=[FormAction(field_id="f_0", action="upload_cv", reasoning="Upload CV")],
+            cv_pdf_path=None,
+        )
+        self.assertTrue(missing_cv_res.should_stop)
+        self.assertIn("no PDF resume", missing_cv_res.reason)
+
+    def test_handles_unknown_field_detached_locator_empty_pick_and_failed_fill(self) -> None:
+        bad_fill = _FakeLocator(fail_fill=True)
+        page = _FakeFrameOrPage(locators={'[data-ai-field-id="f_0"]': bad_fill})
+        controls = [
+            _make_control("f_0", label="Broken Input"),
+            _make_control("f_1", label="Detached Input"),
+        ]
+        actions = [
+            FormAction(field_id="unknown", action="fill", value="x", reasoning="Unknown"),
+            FormAction(field_id="f_1", action="fill", value="x", reasoning="Detached"),
+            FormAction(field_id="f_0", action="pick_option", value="", reasoning="Empty pick"),
+            FormAction(field_id="f_0", action="pick_option", value="Missing Opt", reasoning="Miss"),
+            FormAction(field_id="f_0", action="fill", value="x", reasoning="Fail fill"),
+        ]
+        res = FormExecutor(action_wait_ms=0, navigation_wait_ms=0).execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=controls,
+            actions=actions,
+            cv_pdf_path=None,
+        )
+        self.assertTrue(res.should_stop)
+        self.assertEqual(res.executed_actions, ())
+
+
+if __name__ == "__main__":
+    unittest.main()

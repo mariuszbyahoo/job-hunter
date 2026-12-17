@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from src.sources import (
     CompositeOpportunitySource,
     FeedOpportunitySource,
+    JsonApiOpportunitySource,
     JsonFileOpportunitySource,
+    OpportunitySourceError,
     TextFileOpportunitySource,
 )
 
@@ -100,6 +105,73 @@ class TestOpportunitySources(unittest.TestCase):
                 ]
             ).fetch()
             self.assertEqual(len(combined), 2)
+
+    def test_json_api_source_and_error_handling_paths(self) -> None:
+        api_payload = json.dumps(
+            {
+                "results": [
+                    {
+                        "id": "api_1",
+                        "title": "Python Freelance Gig",
+                        "company": "ApiClient",
+                        "url": "https://example.com/api/1",
+                        "description": "Build a Stripe sync script.",
+                        "opportunity_type": "freelance_gig",
+                        "requirements": ["Python", "Stripe"],
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        class _FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return api_payload
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse()):
+            source = JsonApiOpportunitySource(
+                "https://api.example.com/gigs",
+                source_name="example_api",
+                items_key="results",
+            )
+            items = source.fetch()
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].id, "api_1")
+            self.assertEqual(items[0].source_name, "example_api")
+
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("network down")):
+            with self.assertRaises(OpportunitySourceError):
+                JsonApiOpportunitySource(
+                    "https://api.example.com/gigs",
+                    source_name="broken_api",
+                ).fetch()
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            bad_json = root / "bad.json"
+            bad_json.write_text("{invalid", encoding="utf-8")
+            with self.assertRaises(OpportunitySourceError):
+                JsonFileOpportunitySource(bad_json).fetch()
+
+            missing_desc = root / "missing_desc.json"
+            missing_desc.write_text('[{"apply_url": "https://example.com/1"}]', encoding="utf-8")
+            with self.assertRaises(OpportunitySourceError):
+                JsonFileOpportunitySource(missing_desc).fetch()
+
+            empty_txt = root / "empty.txt"
+            empty_txt.write_text("   ", encoding="utf-8")
+            with self.assertRaises(OpportunitySourceError):
+                TextFileOpportunitySource(empty_txt, "https://example.com/1").fetch()
+
+            bad_xml = root / "bad.rss"
+            bad_xml.write_text("<rss><unclosed>", encoding="utf-8")
+            with self.assertRaises(OpportunitySourceError):
+                FeedOpportunitySource(str(bad_xml)).fetch()
 
 
 if __name__ == "__main__":

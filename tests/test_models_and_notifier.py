@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from src.models import CandidateProfile, ControlMetadata
-from src.notifier import build_osascript_notification
+from src.models import CandidateProfile, ControlMetadata, Opportunity
+from src.notifier import MacOSNotifier, build_osascript_notification
 
 
 class TestModelsAndNotifier(unittest.TestCase):
@@ -51,6 +53,42 @@ class TestModelsAndNotifier(unittest.TestCase):
         self.assertIn(r'\"Senior SWE\"', script)
         self.assertIn(r'\"CV.pdf\"', script)
         self.assertNotIn("\n", script)
+
+    def test_macos_notifier_handles_success_failure_and_missing_binary(self) -> None:
+        notifier = MacOSNotifier()
+        with mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["osascript"], 0, "", ""),
+        ):
+            self.assertTrue(notifier.notify("Title", "Body"))
+
+        with mock.patch(
+            "subprocess.run",
+            return_value=subprocess.CompletedProcess(["osascript"], 1, "", "err"),
+        ):
+            self.assertFalse(notifier.notify("Title", "Body"))
+
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError):
+            self.assertFalse(notifier.notify("Title", "Body"))
+
+    def test_opportunity_to_prompt_context_renders_all_optional_fields(self) -> None:
+        opp = Opportunity(
+            id="opp_full",
+            title="Senior SWE",
+            organization="Acme",
+            apply_url="https://example.com/apply",
+            opportunity_description="Own backend APIs.",
+            opportunity_type_hint="software_engineer",
+            compensation="$120k",
+            location="Remote EU",
+            engagement_model="B2B",
+            requirements=("Python", "PostgreSQL"),
+        )
+        prompt = opp.to_prompt_context()
+        self.assertIn("$120k", prompt)
+        self.assertIn("Remote EU", prompt)
+        self.assertIn("B2B", prompt)
+        self.assertIn("- Python", prompt)
 
 
 if __name__ == "__main__":

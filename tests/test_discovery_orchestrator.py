@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from src.discovery.api_providers import (
     ArbeitnowProvider,
@@ -13,8 +15,15 @@ from src.discovery.api_providers import (
     is_strictly_non_tech_tags,
     matches_remotive_category,
 )
-from src.discovery.orchestrator import OpportunityDiscovery
-from src.discovery.search_provider import RawSearchHit, WebSearchProvider, is_noisy_search_url
+from src.discovery.base import DiscoveryConfig
+from src.discovery.orchestrator import OpportunityDiscovery, build_default_providers
+from src.discovery.search_provider import (
+    RawSearchHit,
+    WebSearchProvider,
+    is_noisy_search_url,
+    search_with_ddgs,
+    search_with_tavily,
+)
 from src.discovery.store import SeenOpportunityStore
 from src.models import CandidateContext, CandidateProfile, FreelancePreferences, Opportunity
 from src.sources import FeedOpportunitySource
@@ -339,6 +348,82 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
             re_run = ignore_seen_discovery.discover(ctx)
             self.assertEqual(re_run.skipped_seen_count, 0)
             self.assertEqual([o.id for o in re_run.opportunities], ["a1", "b1", "a2"])
+
+    def test_build_default_providers_and_search_backends_offline(self) -> None:
+        cfg = DiscoveryConfig(
+            enabled_providers=("remotive", "arbeitnow", "weworkremotely", "web_search", "unknown_x"),
+            max_results=10,
+            remotive_category="software-dev",
+            tavily_api_key="tav-key",
+        )
+        providers = build_default_providers(cfg)
+        self.assertEqual(
+            [p.provider_name for p in providers],
+            ["remotive", "arbeitnow", "weworkremotely", "web_search"],
+        )
+
+        with self.assertRaises(ValueError):
+            DiscoveryConfig(max_results=0)
+        with self.assertRaises(ValueError):
+            DiscoveryConfig(per_provider_limit=0)
+
+        # Tavily REST backend parsing with mocked urllib response.
+        tavily_body = json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "Freelance Python Stripe Gig",
+                        "url": "https://client.example.com/gig/1",
+                        "content": "Build Stripe sync in Python.",
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self) -> bytes:
+                return tavily_body
+
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
+            tav_hits = search_with_tavily("python stripe", 3, 5.0, api_key="tav-key")
+            self.assertEqual(len(tav_hits), 1)
+            self.assertEqual(tav_hits[0].url, "https://client.example.com/gig/1")
+
+        # DuckDuckGo backend parsing with mocked DDGS class.
+        class _FakeDDGS:
+            def __init__(self, timeout: int = 10) -> None:
+                del timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def text(self, query: str, max_results: int = 5):
+                del query, max_results
+                return [
+                    {
+                        "title": "Remote .NET Engineer",
+                        "href": "https://boards.greenhouse.io/co/jobs/123",
+                        "body": "Work with C# and PostgreSQL.",
+                    }
+                ]
+
+        with mock.patch("src.discovery.search_provider._import_ddgs_class", return_value=_FakeDDGS):
+            ddg_hits = search_with_ddgs("dotnet remote", 3, 5.0)
+            self.assertEqual(len(ddg_hits), 1)
+            self.assertIn("greenhouse.io", ddg_hits[0].url)
+
+        with mock.patch("src.discovery.search_provider._import_ddgs_class", return_value=None):
+            with self.assertRaises(RuntimeError):
+                search_with_ddgs("dotnet remote", 3, 5.0)
 
 
 if __name__ == "__main__":

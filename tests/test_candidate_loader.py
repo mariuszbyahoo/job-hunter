@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
-from src.candidate_loader import CandidateLoader, discover_resume_pdf
+from src.candidate_loader import CandidateLoader, discover_resume_pdf, extract_text_from_pdf
 from src.config import ConfigurationError
 
 
@@ -141,6 +144,55 @@ class TestCandidateLoader(unittest.TestCase):
 
             with self.assertRaises(ConfigurationError):
                 loader.load(explicit_candidate_json=root / "missing.json")
+
+    def test_extract_text_from_pdf_and_discover_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            pdf_path = root / "only_doc.pdf"
+            pdf_path.write_bytes(b"%PDF")
+
+            # Single non-resume-named PDF is auto-discovered unambiguously.
+            self.assertEqual(discover_resume_pdf(root), pdf_path)
+
+            # Two non-resume-named PDFs are ambiguous -> returns None.
+            (root / "another_doc.pdf").write_bytes(b"%PDF")
+            self.assertIsNone(discover_resume_pdf(root))
+
+            # Non-existent directory returns None.
+            self.assertIsNone(discover_resume_pdf(root / "no_such_dir"))
+
+            # Mock pypdf.PdfReader for multi-page extraction and empty scanned PDF.
+            fake_reader = SimpleNamespace(
+                pages=[
+                    SimpleNamespace(extract_text=lambda: "Page 1: Senior Engineer\n\n\n\nPython"),
+                    SimpleNamespace(extract_text=lambda: "Page 2: Stripe webhooks"),
+                ]
+            )
+            fake_pypdf = SimpleNamespace(PdfReader=lambda _p: fake_reader)
+            with mock.patch.dict(sys.modules, {"pypdf": fake_pypdf}):
+                extracted = extract_text_from_pdf(pdf_path)
+                self.assertIn("Page 1: Senior Engineer", extracted)
+                self.assertIn("Page 2: Stripe webhooks", extracted)
+                self.assertNotIn("\n\n\n", extracted)
+
+            empty_reader = SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda: "")])
+            with mock.patch.dict(sys.modules, {"pypdf": SimpleNamespace(PdfReader=lambda _p: empty_reader)}):
+                self.assertEqual(extract_text_from_pdf(pdf_path), "")
+
+            def _broken_reader(_p):
+                raise ValueError("corrupt PDF")
+
+            with mock.patch.dict(sys.modules, {"pypdf": SimpleNamespace(PdfReader=_broken_reader)}):
+                with self.assertRaises(ConfigurationError):
+                    extract_text_from_pdf(pdf_path)
+
+            # Malformed candidate.json raises ConfigurationError.
+            bad_cand = root / "bad_candidate.json"
+            bad_cand.write_text("{}", encoding="utf-8")
+            with self.assertRaises(ConfigurationError):
+                CandidateLoader(search_dir=root, pdf_extractor=lambda _: "").load(
+                    explicit_candidate_json=bad_cand
+                )
 
 
 if __name__ == "__main__":

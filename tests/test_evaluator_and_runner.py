@@ -7,13 +7,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from src.config import AppConfig
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import EvaluationError, OpportunityEvaluator, is_transient_api_error
-from src.models import CandidateContext, Opportunity
+from src.models import CandidateContext, ControlMetadata, Opportunity, StepExecutionResult
 from src.runner import ApplicationRunner
-from src.schemas import OpportunityEvaluation
+from src.schemas import FormAction, OpportunityEvaluation, StepPlan
 
 
 def _make_opportunity(opp_id: str, url: str, title: str = "Backend Engineer") -> Opportunity:
@@ -201,6 +202,210 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             # Failed opportunity MUST remain unseen so a future run can retry it.
             self.assertFalse(store.is_seen(opp_fail))
             self.assertTrue(store.is_seen(opp_ok))
+
+    def test_runner_browser_session_handles_steps_stagnation_no_controls_and_handoff(
+        self,
+    ) -> None:
+        opp = _make_opportunity("opp_browser", "https://example.com/apply", "Senior SWE")
+        passing_eval = OpportunityEvaluation(
+            fit_score=90,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Excellent match.",
+            matched_skills=["Python", "PostgreSQL"],
+            missing_or_unclear=["Confirm notice period"],
+            tailored_pitch_points=["Built high-throughput APIs."],
+        )
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.visited: list[str] = []
+
+            def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+                del wait_until
+                self.visited.append(url)
+
+            def wait_for_timeout(self, ms: int) -> None:
+                del ms
+
+            def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                del full_page, type
+                return b"png-bytes"
+
+        class _FakeContext:
+            def __init__(self) -> None:
+                self.pages = [_FakePage()]
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakePlaywrightCM:
+            def __init__(self, ctx: _FakeContext) -> None:
+                self._ctx = ctx
+
+            def __enter__(self):
+                return SimpleNamespace(
+                    chromium=SimpleNamespace(
+                        launch_persistent_context=lambda **_kw: self._ctx
+                    )
+                )
+
+            def __exit__(self, *args):
+                return False
+
+        control = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url="https://example.com/apply",
+            tag="input",
+            role="",
+            control_type="text",
+            name="name",
+            element_id="name",
+            label="Full Name",
+            placeholder="",
+            required=True,
+            current_value="",
+        )
+
+        # Scenario 1: Multi-step fill -> stop_for_user + macOS notification + input() handoff.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            profile_dir = Path(tmp_dir) / "chrome_profile"
+            fake_ctx = _FakeContext()
+            notifications: list[tuple[str, str]] = []
+
+            class _RecordingNotifier:
+                def notify(self, title: str, message: str) -> bool:
+                    notifications.append((title, message))
+                    return True
+
+            step_plans = [
+                StepPlan(
+                    actions=[FormAction(field_id="f_0", action="fill", value="Alex", reasoning="Name")],
+                    status_message="Filled name",
+                ),
+                StepPlan(
+                    actions=[FormAction(action="stop_for_user", reasoning="Ready for manual review")],
+                    status_message="Ready",
+                ),
+            ]
+            exec_results = [
+                StepExecutionResult(should_stop=False, reason="Filled", executed_actions=("fill(f_0)",)),
+                StepExecutionResult(should_stop=True, reason="Ready for manual review", executed_actions=()),
+            ]
+
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=profile_dir,
+                    evaluate_only=False,
+                    max_steps=4,
+                ),
+                evaluator=_FakeEvaluator({"opp_browser": passing_eval}),  # type: ignore[arg-type]
+                planner=SimpleNamespace(plan_step=lambda **_kw: step_plans.pop(0)),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda _p: ([control], {0: _p})),  # type: ignore[arg-type]
+                executor=SimpleNamespace(execute=lambda **_kw: exec_results.pop(0)),  # type: ignore[arg-type]
+                notifier=_RecordingNotifier(),
+                input_fn=lambda _prompt: "",
+            )
+
+            with mock.patch("src.runner.sync_playwright", return_value=_FakePlaywrightCM(fake_ctx)):
+                summary = runner.run_single(
+                    opportunity=opp,
+                    candidate_context=CandidateContext(
+                        profile=None,
+                        resume_text="Python engineer.",
+                        cv_pdf_path=Path("Alex_Resume.pdf"),
+                    ),
+                )
+
+            self.assertTrue(summary.browser_launched)
+            self.assertTrue(fake_ctx.closed)
+            self.assertEqual(summary.executed_actions, ("fill(f_0)",))
+            self.assertEqual(len(notifications), 1)
+            self.assertIn("90/100", notifications[0][0])
+
+        # Scenario 2: Stagnation detection stops identical repeated step plans + handles EOFError.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fake_ctx = _FakeContext()
+            repeated_plan = StepPlan(
+                actions=[FormAction(field_id="f_0", action="click", reasoning="Open menu")],
+                status_message="Opening menu",
+            )
+            runner_stag = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=Path(tmp_dir) / "profile2",
+                    evaluate_only=False,
+                    max_steps=4,
+                ),
+                evaluator=_FakeEvaluator({"opp_browser": passing_eval}),  # type: ignore[arg-type]
+                planner=SimpleNamespace(plan_step=lambda **_kw: repeated_plan),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda _p: ([control], {0: _p})),  # type: ignore[arg-type]
+                executor=SimpleNamespace(
+                    execute=lambda **_kw: StepExecutionResult(
+                        should_stop=False,
+                        reason="Clicked",
+                        executed_actions=("click(f_0)",),
+                    )
+                ),  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                input_fn=lambda _prompt: (_ for _ in ()).throw(EOFError()),
+            )
+            with mock.patch("src.runner.sync_playwright", return_value=_FakePlaywrightCM(fake_ctx)):
+                stag_summary = runner_stag.run_single(
+                    opportunity=opp,
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+            self.assertIn("twice in a row", stag_summary.stop_reason)
+            self.assertTrue(fake_ctx.closed)
+
+        # Scenario 3: No controls detected on page stops immediately and hands off.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fake_ctx = _FakeContext()
+            runner_empty = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=Path(tmp_dir) / "profile3",
+                    evaluate_only=False,
+                ),
+                evaluator=_FakeEvaluator({"opp_browser": passing_eval}),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda _p: ([], {})),  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                input_fn=lambda _prompt: "",
+            )
+            with mock.patch("src.runner.sync_playwright", return_value=_FakePlaywrightCM(fake_ctx)):
+                empty_summary = runner_empty.run_single(
+                    opportunity=opp,
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+            self.assertIn("No interactive form controls", empty_summary.stop_reason)
+
+    def test_runner_skips_browser_for_rejected_opportunity(self) -> None:
+        opp = _make_opportunity("opp_low", "https://example.com/low")
+        low_eval = OpportunityEvaluation(
+            fit_score=40,
+            opportunity_type="software_engineer",
+            should_apply=False,
+            summary="Weak match.",
+        )
+        runner = ApplicationRunner(
+            config=AppConfig(gemini_api_key="test-key", min_score=70, evaluate_only=False),
+            evaluator=_FakeEvaluator({"opp_low": low_eval}),  # type: ignore[arg-type]
+            planner=None,  # type: ignore[arg-type]
+            inspector=None,  # type: ignore[arg-type]
+            executor=None,  # type: ignore[arg-type]
+            notifier=_StubNotifier(),
+        )
+        summary = runner.run_single(
+            opportunity=opp,
+            candidate_context=CandidateContext(profile=None, resume_text="Python"),
+        )
+        self.assertFalse(summary.browser_launched)
+        self.assertIn("Skipped browser launch", summary.stop_reason)
 
 
 if __name__ == "__main__":

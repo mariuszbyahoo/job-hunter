@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 from src.config import AppConfig, ConfigurationError
 
@@ -32,6 +36,46 @@ class TestAppConfig(unittest.TestCase):
         )
         self.assertEqual(cfg.min_score, 70)
         self.assertTrue(cfg.evaluate_only)
+
+    def test_rejects_invalid_max_results(self) -> None:
+        with self.assertRaises(ConfigurationError):
+            AppConfig(gemini_api_key="test-key", max_results=0)
+
+    def test_from_env_parses_env_file_and_validates_integers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            env_file = Path(tmp_dir) / ".env"
+            env_file.write_text(
+                "\n".join(
+                    [
+                        "GEMINI_API_KEY=file-key",
+                        "GEMINI_MODEL=gemini-3.5-flash-lite",
+                        "MIN_SCORE=75",
+                        "MAX_STEPS=6",
+                        "MAX_RESULTS=12",
+                        "DISCOVERY_PROVIDERS=remotive,web_search",
+                        "REMOTIVE_CATEGORY=devops-sysadmin",
+                        "TAVILY_API_KEY=tav-secret",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                cfg = AppConfig.from_env(env_file=env_file)
+                self.assertEqual(cfg.gemini_api_key, "file-key")
+                self.assertEqual(cfg.min_score, 75)
+                self.assertEqual(cfg.max_steps, 6)
+                self.assertEqual(cfg.max_results, 12)
+                self.assertEqual(cfg.discovery_providers, ("remotive", "web_search"))
+                self.assertEqual(cfg.remotive_category, "devops-sysadmin")
+                self.assertEqual(cfg.tavily_api_key, "tav-secret")
+
+            with mock.patch.dict(
+                os.environ,
+                {"GEMINI_API_KEY": "k", "MIN_SCORE": "not-an-int"},
+                clear=True,
+            ):
+                with self.assertRaises(ConfigurationError):
+                    AppConfig.from_env(env_file=None)
 
 
 if __name__ == "__main__":

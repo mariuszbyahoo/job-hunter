@@ -430,6 +430,8 @@ class ApplicationRunner:
                         break
                     last_action_signature = signature
 
+                    pages_before = list(context.pages)
+                    url_before_step = getattr(page, "url", "")
                     result = self._executor.execute(
                         page=page,
                         frame_map=frame_map,
@@ -445,6 +447,21 @@ class ApplicationRunner:
                         step_history.append(
                             f"Step {step_num}: {', '.join(result.executed_actions)}"
                         )
+
+                    switched_page = _resolve_active_page(
+                        current_page=page,
+                        executor_active_page=getattr(self._executor, "active_page", None),
+                        context_pages=context.pages,
+                        previous_pages=pages_before,
+                    )
+                    if switched_page is not page:
+                        page = switched_page
+                        last_action_signature = None
+                        new_url = getattr(page, "url", "new tab")
+                        logger.info("Switched active browser tab to %s", new_url)
+                        print(f"  -> Switched active tab to: {new_url}")
+                    elif getattr(page, "url", "") != url_before_step:
+                        last_action_signature = None
 
                     if result.should_stop:
                         stop_reason = result.reason
@@ -508,6 +525,22 @@ class ApplicationRunner:
             )
         except EOFError:
             logger.info("stdin closed; proceeding to close browser.")
+
+
+def _resolve_active_page(
+    *,
+    current_page: object,
+    executor_active_page: object | None,
+    context_pages: Sequence[object],
+    previous_pages: Sequence[object],
+) -> object:
+    """Return a newly opened tab if clicking navigation opened one, else ``current_page``."""
+    if executor_active_page is not None and executor_active_page is not current_page:
+        return executor_active_page
+    for candidate in reversed(context_pages):
+        if all(candidate is not old for old in previous_pages):
+            return candidate
+    return current_page
 
 
 def _action_signature(

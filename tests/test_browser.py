@@ -8,9 +8,12 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from src.browser.dom_inspector import DomInspector
+from unittest.mock import patch
+
+from src.browser.dom_inspector import DomInspector, _INSPECT_FRAME_JS
 from src.browser.form_executor import FormExecutor
-from src.browser.form_planner import FormPlanner, PlanningError
+from src.browser.form_planner import FormPlanner, PlanningError, _PLANNER_SYSTEM_INSTRUCTION
+from src.config import AppConfig
 from src.models import (
     CandidateContext,
     CandidateProfile,
@@ -18,7 +21,8 @@ from src.models import (
     ControlOption,
     Opportunity,
 )
-from src.schemas import FormAction, OpportunityEvaluation
+from src.runner import ApplicationRunner
+from src.schemas import FormAction, OpportunityEvaluation, StepPlan
 
 
 def _make_control(
@@ -58,6 +62,7 @@ class _FakeLocator:
         attrs: dict[str, str] | None = None,
         fail_select_label: bool = False,
         fail_fill: bool = False,
+        on_click=None,
     ) -> None:
         self._count = count_value
         self._visible = visible
@@ -65,6 +70,7 @@ class _FakeLocator:
         self._attrs = attrs or {}
         self._fail_select_label = fail_select_label
         self._fail_fill = fail_fill
+        self._on_click = on_click
         self.calls: list[tuple[str, object]] = []
 
     @property
@@ -99,6 +105,8 @@ class _FakeLocator:
 
     def click(self) -> None:
         self.calls.append(("click", None))
+        if self._on_click is not None:
+            self._on_click()
 
     def set_input_files(self, path: str) -> None:
         self.calls.append(("set_input_files", path))
@@ -114,10 +122,16 @@ class _FakeFrameOrPage:
         *,
         locators: dict[str, _FakeLocator] | None = None,
         role_locators: dict[tuple[str, str], _FakeLocator] | None = None,
+        url: str = "https://example.com/job",
+        context=None,
     ) -> None:
         self._locators = locators or {}
         self._role_locators = role_locators or {}
+        self.url = url
+        self.context = context
         self.waits: list[int] = []
+        self.load_state_calls: list[str] = []
+        self.brought_to_front = False
 
     def locator(self, selector: str) -> _FakeLocator:
         return self._locators.get(selector, _FakeLocator(count_value=0, visible=False))
@@ -131,6 +145,13 @@ class _FakeFrameOrPage:
 
     def wait_for_timeout(self, ms: int) -> None:
         self.waits.append(ms)
+
+    def wait_for_load_state(self, state: str = "load", *, timeout: int | None = None) -> None:
+        del timeout
+        self.load_state_calls.append(state)
+
+    def bring_to_front(self) -> None:
+        self.brought_to_front = True
 
 
 class TestDomInspector(unittest.TestCase):
@@ -197,6 +218,76 @@ class TestDomInspector(unittest.TestCase):
         self.assertEqual(controls[1].frame_idx, 2)
         self.assertTrue(controls[1].is_hidden_file_input)
         self.assertEqual(set(frame_map.keys()), {0, 1, 2})
+
+    def test_collects_navigation_links_and_buttons_when_no_form_inputs_exist(self) -> None:
+        class _LandingPageFrame:
+            url = "https://board.example.com/jobs/senior-backend"
+
+            def evaluate(self, script, arg):
+                # Ensure the inspected JS script uses raw word-boundary regexes (not \x08 backspace).
+                assert "\x08" not in script
+                assert arg == {"frameIdx": 0, "startIdx": 0}
+                return [
+                    {
+                        "field_id": "f_0",
+                        "frame_idx": 0,
+                        "frame_url": self.url,
+                        "tag": "a",
+                        "role": "",
+                        "type": "link",
+                        "name": "",
+                        "id": "apply-link",
+                        "label": "Apply on company site",
+                        "placeholder": "",
+                        "required": False,
+                        "current_value": "Apply on company site",
+                    },
+                    {
+                        "field_id": "f_1",
+                        "frame_idx": 0,
+                        "frame_url": self.url,
+                        "tag": "button",
+                        "role": "",
+                        "type": "button",
+                        "name": "",
+                        "id": "easy-apply-btn",
+                        "label": "Easy Apply",
+                        "placeholder": "",
+                        "required": False,
+                        "current_value": "Easy Apply",
+                    },
+                ]
+
+        fake_page = SimpleNamespace(frames=[_LandingPageFrame()])
+        controls, _ = DomInspector().collect_controls(fake_page)  # type: ignore[arg-type]
+
+        self.assertEqual(len(controls), 2)
+        self.assertEqual(controls[0].tag, "a")
+        self.assertEqual(controls[0].control_type, "link")
+        self.assertEqual(controls[0].label, "Apply on company site")
+        self.assertEqual(controls[1].tag, "button")
+        self.assertEqual(controls[1].control_type, "button")
+        self.assertEqual(controls[1].label, "Easy Apply")
+
+        # Verify the JS inspector source contains valid regexes & required CTA keywords.
+        self.assertNotIn("\x08", _INSPECT_FRAME_JS)
+        lowered_js = _INSPECT_FRAME_JS.lower()
+        for keyword in (
+            "apply",
+            "aplikuj",
+            "start",
+            "continue",
+            "next",
+            "dalej",
+            "view",
+            "see",
+            "company",
+            "easy",
+            "manual",
+            "submit",
+        ):
+            self.assertIn(keyword, lowered_js)
+        self.assertIn("controlType = 'link'", _INSPECT_FRAME_JS)
 
 
 class TestFormPlanner(unittest.TestCase):
@@ -544,6 +635,223 @@ class TestFormExecutor(unittest.TestCase):
             filled_fields_count=0,
         )
         self.assertIn("filled_fields_count: 0", prompt)
+        self.assertIn("stop_for_user", _PLANNER_SYSTEM_INSTRUCTION)
+        self.assertIn("Apply on company site", _PLANNER_SYSTEM_INSTRUCTION)
+        self.assertIn("do NOT immediately", _PLANNER_SYSTEM_INSTRUCTION)
+
+    def test_executor_waits_for_load_and_switches_active_page_when_navigation_opens_new_tab(
+        self,
+    ) -> None:
+        fake_context = SimpleNamespace(pages=[])
+        new_tab = _FakeFrameOrPage(url="https://ats.company.example.com/apply/123", context=fake_context)
+
+        def _open_new_tab() -> None:
+            fake_context.pages.append(new_tab)
+
+        apply_link_loc = _FakeLocator(on_click=_open_new_tab)
+        stale_input_loc = _FakeLocator()
+        landing_page = _FakeFrameOrPage(
+            url="https://aggregator.example.com/job/123",
+            context=fake_context,
+            locators={
+                '[data-ai-field-id="f_0"]': apply_link_loc,
+                '[data-ai-field-id="f_1"]': stale_input_loc,
+            },
+        )
+        fake_context.pages.append(landing_page)
+
+        controls = [
+            _make_control(
+                "f_0",
+                tag="a",
+                control_type="link",
+                label="Apply on company site",
+                current_value="Apply on company site",
+            ),
+            _make_control("f_1", tag="input", control_type="text", label="Stale Field"),
+        ]
+        actions = [
+            FormAction(field_id="f_0", action="click", reasoning="Open company ATS"),
+            FormAction(field_id="f_1", action="fill", value="Should not run", reasoning="Stale"),
+        ]
+
+        executor = FormExecutor(action_wait_ms=10, navigation_wait_ms=25)
+        result = executor.execute(
+            page=landing_page,  # type: ignore[arg-type]
+            frame_map={0: landing_page},  # type: ignore[dict-item]
+            controls=controls,
+            actions=actions,
+            cv_pdf_path=None,
+            filled_fields_count=0,
+        )
+
+        self.assertFalse(result.should_stop)
+        self.assertEqual(apply_link_loc.calls, [("click", None)])
+        # Stale actions after opening a new tab must not run on the old landing page.
+        self.assertEqual(stale_input_loc.calls, [])
+        self.assertIn("domcontentloaded", landing_page.load_state_calls)
+        self.assertIn("domcontentloaded", new_tab.load_state_calls)
+        self.assertTrue(new_tab.brought_to_front)
+        self.assertIs(executor.active_page, new_tab)
+
+    def test_runner_switches_to_new_tab_opened_by_landing_page_navigation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            config = AppConfig(
+                gemini_api_key="test-key",
+                min_score=70,
+                max_steps=3,
+                chrome_profile_dir=tmp_path / "profile",
+            )
+            opp = Opportunity(
+                id="nav_tab_1",
+                title="Senior Backend Engineer",
+                organization="Northstar",
+                apply_url="https://board.example.com/jobs/1",
+                opportunity_description="Python / .NET backend role.",
+            )
+            ctx = CandidateContext(
+                profile=CandidateProfile(full_name="Alex Rivera", email="alex@example.com"),
+                resume_text="Backend engineer",
+            )
+            evaluation = OpportunityEvaluation(
+                fit_score=90,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Great fit.",
+            )
+
+            pages: list[object] = []
+
+            class _TabPage:
+                def __init__(self, url: str, ctx_ref) -> None:
+                    self.url = url
+                    self.context = ctx_ref
+                    self.frames = [self]
+                    self.goto_urls: list[str] = []
+
+                def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+                    del wait_until
+                    self.goto_urls.append(url)
+
+                def wait_for_timeout(self, ms: int) -> None:
+                    del ms
+
+                def wait_for_load_state(self, state: str = "domcontentloaded", *, timeout: int | None = None) -> None:
+                    del state, timeout
+
+                def bring_to_front(self) -> None:
+                    pass
+
+                def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                    del full_page, type
+                    return b"png"
+
+            fake_context = SimpleNamespace(
+                pages=pages,
+                close=lambda: None,
+                new_page=lambda: None,
+            )
+            landing_tab = _TabPage("https://board.example.com/jobs/1", fake_context)
+            ats_tab = _TabPage("https://ats.northstar.example.com/apply", fake_context)
+            pages.append(landing_tab)
+
+            class _FakePWManager:
+                def __enter__(self):
+                    return SimpleNamespace(
+                        chromium=SimpleNamespace(
+                            launch_persistent_context=lambda **_kw: fake_context
+                        )
+                    )
+
+                def __exit__(self, *_exc):
+                    return False
+
+            inspected_urls: list[str] = []
+
+            class _StubInspector:
+                def collect_controls(self, page):
+                    inspected_urls.append(page.url)
+                    if page is landing_tab:
+                        return (
+                            [
+                                _make_control(
+                                    "f_0",
+                                    tag="a",
+                                    control_type="link",
+                                    label="Apply on company site",
+                                    current_value="Apply on company site",
+                                )
+                            ],
+                            {0: page},
+                        )
+                    return ([_make_control("f_0", label="Full Name")], {0: page})
+
+            plan_calls = {"count": 0}
+
+            class _StubPlanner:
+                def plan_step(self, **_kw):
+                    plan_calls["count"] += 1
+                    if plan_calls["count"] == 1:
+                        return StepPlan(
+                            actions=[
+                                FormAction(
+                                    field_id="f_0",
+                                    action="click",
+                                    reasoning="Open company application page",
+                                )
+                            ],
+                            status_message="Clicking Apply on company site",
+                        )
+                    return StepPlan(
+                        actions=[FormAction(action="stop_for_user", reasoning="ATS form loaded")],
+                        status_message="Ready on ATS tab",
+                    )
+
+            class _TabOpeningExecutor:
+                active_page = None
+
+                def execute(self, *, page, **_kw):
+                    if page is landing_tab:
+                        pages.append(ats_tab)
+                        self.active_page = ats_tab
+                        return SimpleNamespace(
+                            should_stop=False,
+                            reason="Switched to newly opened tab.",
+                            executed_actions=("click(f_0)",),
+                            guardrail_triggered=False,
+                            filled_fields_delta=0,
+                        )
+                    self.active_page = page
+                    return SimpleNamespace(
+                        should_stop=True,
+                        reason="ATS form loaded",
+                        executed_actions=(),
+                        guardrail_triggered=False,
+                        filled_fields_delta=0,
+                    )
+
+            runner = ApplicationRunner(
+                config=config,
+                evaluator=SimpleNamespace(evaluate=lambda **_kw: evaluation),  # type: ignore[arg-type]
+                planner=_StubPlanner(),  # type: ignore[arg-type]
+                inspector=_StubInspector(),  # type: ignore[arg-type]
+                executor=_TabOpeningExecutor(),  # type: ignore[arg-type]
+                notifier=SimpleNamespace(notify=lambda _t, _m: True),  # type: ignore[arg-type]
+                input_fn=lambda _p: "",
+            )
+
+            with patch("src.runner.sync_playwright", return_value=_FakePWManager()):
+                summary = runner.run_single(opportunity=opp, candidate_context=ctx)
+
+            self.assertEqual(
+                inspected_urls,
+                [
+                    "https://board.example.com/jobs/1",
+                    "https://ats.northstar.example.com/apply",
+                ],
+            )
+            self.assertEqual(summary.stop_reason, "ATS form loaded")
 
 
 if __name__ == "__main__":

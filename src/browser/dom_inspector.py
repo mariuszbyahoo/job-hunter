@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 # JavaScript evaluated inside each accessible frame to find interactive controls
 # and attach temporary `data-ai-field-id` attributes (`f_0`, `f_1`, ...).
-_INSPECT_FRAME_JS = """
+_INSPECT_FRAME_JS = r"""
 ({ frameIdx, startIdx }) => {
     const selector = [
         'input',
@@ -31,33 +31,34 @@ _INSPECT_FRAME_JS = """
     ].join(',');
 
     const elements = Array.from(document.querySelectorAll(selector));
-    const applyCtaRe = /\b(apply|aplikuj)\b/i;
-    const hardSubmitRe = /\b(submit|send|wyślij|wyslij|zgłoś|zglos|prześlij|przeslij|złóż|zloz)\b/i;
+    const navCtaRe = /\b(apply(\s+now|\s+manually|\s+on\s+company\s+site|\s+for\s+this\s+(job|role|position))?|easy\s+apply|aplikuj|start\s+application|go\s+to\s+application|continue|next|dalej|kontynuuj|view\s+(job|details|role|position)|see\s+(job|details|role|position)|job\s+details|manual(ly)?|submit)\b/i;
+
+    const cleanText = (val) => (val || '').replace(/\s+/g, ' ').trim();
 
     const getLabel = (el) => {
         if (el.id) {
             const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-            if (lbl && lbl.innerText.trim()) return lbl.innerText.trim();
+            if (lbl && cleanText(lbl.innerText)) return cleanText(lbl.innerText);
         }
         const parentLbl = el.closest('label');
-        if (parentLbl && parentLbl.innerText.trim()) return parentLbl.innerText.trim();
+        if (parentLbl && cleanText(parentLbl.innerText)) return cleanText(parentLbl.innerText);
 
-        const ariaLbl = el.getAttribute('aria-label');
-        if (ariaLbl && ariaLbl.trim()) return ariaLbl.trim();
+        const ariaLbl = cleanText(el.getAttribute('aria-label'));
+        if (ariaLbl) return ariaLbl;
 
         const labelledBy = el.getAttribute('aria-labelledby');
         if (labelledBy) {
             const parts = labelledBy
-                .split(/\\s+/)
+                .split(/\s+/)
                 .map((id) => document.getElementById(id))
                 .filter(Boolean)
-                .map((node) => node.innerText.trim())
+                .map((node) => cleanText(node.innerText))
                 .filter(Boolean);
             if (parts.length > 0) return parts.join(' ');
         }
 
-        const titleAttr = el.getAttribute('title');
-        if (titleAttr && titleAttr.trim()) return titleAttr.trim();
+        const titleAttr = cleanText(el.getAttribute('title'));
+        if (titleAttr) return titleAttr;
         return '';
     };
 
@@ -90,19 +91,19 @@ _INSPECT_FRAME_JS = """
         if (!isVisuallyVisible(el)) {
             return false;
         }
-        // For generic buttons/links without dropdown attributes, only include navigation-style
-        // Apply / Aplikuj CTAs (never Submit/Send/Wyślij or arbitrary page links).
+        // For generic clickable buttons/links (not dropdown toggles), include only
+        // navigation-relevant CTAs (SubmissionGuardrail strictly gates submit clicks).
         const isGenericButtonOrLink = (
             (tag === 'button' && !el.hasAttribute('aria-expanded') && el.getAttribute('aria-haspopup') !== 'listbox')
             || tag === 'a'
             || (role === 'button' && !el.hasAttribute('aria-expanded') && el.getAttribute('aria-haspopup') !== 'listbox')
         );
         if (isGenericButtonOrLink) {
-            if (tag === 'button' && inputType === 'submit') return false;
-            const text = `${el.innerText || ''} ${el.getAttribute('aria-label') || ''}`.trim();
-            if (!text || text.length > 60) return false;
-            if (hardSubmitRe.test(text)) return false;
-            return applyCtaRe.test(text);
+            const visibleText = cleanText(el.innerText || el.textContent);
+            const ariaText = cleanText(el.getAttribute('aria-label'));
+            const combined = cleanText(`${visibleText} ${ariaText}`);
+            if (!combined || combined.length > 120) return false;
+            return navCtaRe.test(combined);
         }
         return true;
     };
@@ -117,6 +118,7 @@ _INSPECT_FRAME_JS = """
         const inputType = (el.getAttribute('type') || '').toLowerCase();
         const isNativeSelect = tag === 'select';
         const isFileInput = tag === 'input' && inputType === 'file';
+        const isButtonOrLink = tag === 'a' || tag === 'button' || role === 'button';
 
         const options = isNativeSelect
             ? Array.from(el.options).map((o) => ({
@@ -126,14 +128,16 @@ _INSPECT_FRAME_JS = """
             : [];
 
         let controlType = inputType;
-        if (!controlType) {
-            if (role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
-                controlType = 'custom_dropdown';
-            } else if (role === 'checkbox') {
-                controlType = 'checkbox';
-            } else {
-                controlType = tag;
-            }
+        if (role === 'combobox' || el.getAttribute('aria-haspopup') === 'listbox') {
+            controlType = 'custom_dropdown';
+        } else if (role === 'checkbox') {
+            controlType = 'checkbox';
+        } else if (tag === 'a' && role !== 'button') {
+            controlType = 'link';
+        } else if (tag === 'button' || role === 'button') {
+            controlType = inputType === 'submit' ? 'submit' : 'button';
+        } else if (!controlType) {
+            controlType = tag;
         }
 
         let checked = null;
@@ -143,6 +147,12 @@ _INSPECT_FRAME_JS = """
             checked = el.getAttribute('aria-checked') === 'true';
         }
 
+        const visibleText = cleanText(el.innerText || el.textContent);
+        const ariaText = cleanText(el.getAttribute('aria-label'));
+        const label = isButtonOrLink
+            ? (visibleText || ariaText || getLabel(el))
+            : getLabel(el);
+
         let currentValue = '';
         if (isNativeSelect) {
             const selectedOption = el.options[el.selectedIndex];
@@ -150,7 +160,7 @@ _INSPECT_FRAME_JS = """
         } else if (isFileInput) {
             currentValue = el.files && el.files.length > 0 ? el.files[0].name : '';
         } else {
-            currentValue = (el.value || el.innerText || '').trim().slice(0, 160);
+            currentValue = cleanText(el.value || visibleText).slice(0, 160);
         }
 
         return {
@@ -162,7 +172,7 @@ _INSPECT_FRAME_JS = """
             type: controlType,
             name: el.getAttribute('name') || '',
             id: el.getAttribute('id') || '',
-            label: getLabel(el),
+            label,
             placeholder: el.getAttribute('placeholder') || '',
             required: Boolean(el.required || el.getAttribute('aria-required') === 'true'),
             checked,

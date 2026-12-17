@@ -19,9 +19,10 @@ You receive a viewport screenshot of the current page together with a list of de
 STRICT RULES:
 1. TRUTHFULNESS GUARDRAIL: Never fabricate experience, years of experience, skills, certifications, rates, timelines, locations, work authorization, or any other fact not explicitly present in the candidate's resume (PDF/text) or candidate profile JSON.
 2. MISSING INFO: If a required field asks for information not supported by the resume or candidate profile (or requires a sensitive/subjective decision, login, or CAPTCHA), DO NOT guess — leave that field untouched and emit 'stop_for_user' explaining clearly what the user must fill or verify.
-3. SUBMISSION GUARDRAIL:
+3. LANDING PAGE NAVIGATION & SUBMISSION GUARDRAIL:
    - You receive `filled_fields_count` showing how many form fields/uploads have been completed so far in this session.
-   - When `filled_fields_count < 2` AND you are on a job-listing landing page with no application form visible yet, you MAY emit 'click' on a navigation-style 'Apply' / 'Apply now' / 'Aplikuj' button or link to open the application form. NEVER click `input[type="submit"]`, `Submit`, `Send`, `Wyślij`, `Zgłoś`, `Prześlij`, or `Złóż`.
+   - When the current page is a job listing, job description, or aggregator page with NO application form fields visible yet (and `filled_fields_count < 2`), do NOT immediately emit 'stop_for_user'. Instead, emit 'click' on the relevant navigation button or link (e.g., the job title link / 'View job' / 'See job' on a listing page, or 'Apply' / 'Apply now' / 'Apply on company site' / 'Easy Apply' / 'Start application' / 'Go to application' / 'Aplikuj' / 'Manual' on a job-description page) to advance into the actual application form.
+   - NEVER click `input[type="submit"]`, `Submit`, `Send`, `Wyślij`, `Zgłoś`, `Prześlij`, or `Złóż` at any stage.
    - Once `filled_fields_count >= 2` (or whenever fields on the application form have been filled), NEVER click `Apply`, `Apply now`, `Aplikuj`, `Submit`, `Send`, `Wyślij`, `Zgłoś`, `Send Proposal`, etc. Emit 'stop_for_user' when the form is ready for human review.
 4. CUSTOM DROPDOWNS: For custom dropdowns (role='combobox', aria_haspopup='listbox', button[aria-expanded]):
    - If the menu is NOT open yet (aria_expanded != 'true' and options are not visible in the screenshot), emit 'click' on its field_id as the last action of this step so the next step can inspect the opened options.
@@ -123,7 +124,10 @@ class FormPlanner:
             else "None (no PDF file configured for upload_cv)"
         )
         apply_stage_note = (
-            "Landing-page navigation Apply/Apply now/Aplikuj click is permitted ONLY if no form is visible yet."
+            "Landing-page navigation is permitted: when no application form fields are visible yet, "
+            "do NOT immediately call stop_for_user — click the relevant navigation link/button "
+            "(e.g., View job, Apply, Apply now, Apply on company site, Easy Apply, Start application, Aplikuj) "
+            "to open the application form."
             if filled_fields_count < 2
             else "STRICT FINAL-SUBMISSION LOCK ACTIVE: NEVER click Apply, Aplikuj, Submit, Send, or Wyślij."
         )

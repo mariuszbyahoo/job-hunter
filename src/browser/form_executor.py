@@ -36,6 +36,12 @@ class FormExecutor:
     ) -> None:
         self._action_wait_ms = action_wait_ms
         self._navigation_wait_ms = navigation_wait_ms
+        self._active_page: Page | None = None
+
+    @property
+    def active_page(self) -> Page | None:
+        """Return the active browser tab after the latest ``execute()`` call."""
+        return self._active_page
 
     def execute(
         self,
@@ -49,6 +55,7 @@ class FormExecutor:
         filled_fields_count: int = 0,
     ) -> StepExecutionResult:
         """Execute a step's actions and track newly filled fields for context-aware guardrails."""
+        self._active_page = page
         if not actions:
             return StepExecutionResult(
                 should_stop=True,
@@ -170,6 +177,9 @@ class FormExecutor:
                 )
 
             before_count = len(executed)
+            pages_before = _snapshot_context_pages(page)
+            url_before = getattr(page, "url", "")
+            is_navigation_click = action.action == "click" and _is_navigation_control(meta)
             self._execute_control_action(
                 page=page,
                 locator=locator,
@@ -177,9 +187,33 @@ class FormExecutor:
                 action=action,
                 resolved_cv_path=resolved_cv_path,
                 executed=executed,
+                is_navigation_click=is_navigation_click,
             )
-            if len(executed) > before_count and action.action in {"fill", "select", "upload_cv"}:
-                filled_delta += 1
+            if len(executed) > before_count:
+                if action.action in {"fill", "select", "upload_cv"}:
+                    filled_delta += 1
+                elif action.action == "click":
+                    new_page = _find_newly_opened_page(page, pages_before)
+                    if new_page is not None:
+                        self._wait_for_navigation_or_settle(new_page, is_navigation=True)
+                        _safe_bring_to_front(new_page)
+                        self._active_page = new_page
+                        return StepExecutionResult(
+                            should_stop=False,
+                            reason=(
+                                f"Switched to newly opened tab "
+                                f"({getattr(new_page, 'url', 'new tab')})."
+                            ),
+                            executed_actions=tuple(executed),
+                            filled_fields_delta=filled_delta,
+                        )
+                    if is_navigation_click and getattr(page, "url", "") != url_before:
+                        return StepExecutionResult(
+                            should_stop=False,
+                            reason=f"Navigated to {getattr(page, 'url', 'next page')}.",
+                            executed_actions=tuple(executed),
+                            filled_fields_delta=filled_delta,
+                        )
 
         if not executed:
             return StepExecutionResult(
@@ -206,6 +240,7 @@ class FormExecutor:
         action: FormAction,
         resolved_cv_path: str | None,
         executed: list[str],
+        is_navigation_click: bool = False,
     ) -> None:
         try:
             if action.action == "fill" and action.value is not None:
@@ -219,7 +254,7 @@ class FormExecutor:
                 executed.append(f"select({meta.field_id}, {action.value!r})")
             elif action.action == "click":
                 locator.click()
-                page.wait_for_timeout(self._action_wait_ms)
+                self._wait_for_navigation_or_settle(page, is_navigation=is_navigation_click)
                 executed.append(f"click({meta.field_id})")
             elif action.action == "upload_cv" and resolved_cv_path is not None:
                 locator.set_input_files(resolved_cv_path)
@@ -233,6 +268,22 @@ class FormExecutor:
                 meta.label or meta.name,
                 exc,
             )
+
+    def _wait_for_navigation_or_settle(self, page: Page, *, is_navigation: bool) -> None:
+        """Wait briefly for DOM load state (on navigation) and UI settle timeout."""
+        if is_navigation:
+            wait_for_load = getattr(page, "wait_for_load_state", None)
+            if callable(wait_for_load):
+                try:
+                    wait_for_load(
+                        "domcontentloaded",
+                        timeout=max(self._navigation_wait_ms, 1000),
+                    )
+                except Exception:
+                    pass
+            page.wait_for_timeout(self._navigation_wait_ms)
+        else:
+            page.wait_for_timeout(self._action_wait_ms)
 
     def _execute_click_next(
         self,
@@ -270,8 +321,14 @@ class FormExecutor:
                     guardrail_triggered=True,
                     filled_fields_delta=filled_delta,
                 )
+            pages_before = _snapshot_context_pages(page)
             button.click()
-            page.wait_for_timeout(self._navigation_wait_ms)
+            self._wait_for_navigation_or_settle(page, is_navigation=True)
+            new_page = _find_newly_opened_page(page, pages_before)
+            if new_page is not None:
+                self._wait_for_navigation_or_settle(new_page, is_navigation=True)
+                _safe_bring_to_front(new_page)
+                self._active_page = new_page
             executed.append(f"click_next({label!r})")
             return StepExecutionResult(
                 should_stop=False,
@@ -360,3 +417,38 @@ class FormExecutor:
                 except Exception:
                     continue
         return False
+
+
+def _is_navigation_control(meta: ControlMetadata) -> bool:
+    """Return True when ``meta`` is a link or button CTA rather than a dropdown/checkbox."""
+    if meta.aria_haspopup == "listbox" or meta.aria_expanded in {"true", "false"}:
+        return False
+    if meta.control_type in {"checkbox", "radio", "custom_dropdown"}:
+        return False
+    return meta.tag in {"a", "button"} or meta.control_type in {"link", "button"} or meta.role == "button"
+
+
+def _snapshot_context_pages(page: Page) -> list[Page]:
+    """Safely snapshot open tabs in ``page.context.pages`` (returns ``[]`` if unavailable)."""
+    ctx = getattr(page, "context", None)
+    pages = getattr(ctx, "pages", None)
+    return list(pages) if pages is not None else []
+
+
+def _find_newly_opened_page(page: Page, previous_pages: Sequence[Page]) -> Page | None:
+    """Return the newest tab added to ``page.context.pages`` since ``previous_pages``."""
+    current_pages = _snapshot_context_pages(page)
+    for candidate in reversed(current_pages):
+        if all(candidate is not old for old in previous_pages):
+            return candidate
+    return None
+
+
+def _safe_bring_to_front(page: Page) -> None:
+    """Bring ``page`` to front when supported, ignoring non-fatal errors."""
+    bring = getattr(page, "bring_to_front", None)
+    if callable(bring):
+        try:
+            bring()
+        except Exception:
+            pass

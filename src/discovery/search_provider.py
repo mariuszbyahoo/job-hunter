@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import time
@@ -11,7 +12,11 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from src.discovery.base import DEFAULT_PER_PROVIDER_LIMIT, normalize_opportunity_url
+from src.discovery.base import (
+    DEFAULT_MAX_PAGES,
+    DEFAULT_PER_PROVIDER_LIMIT,
+    normalize_opportunity_url,
+)
 from src.discovery.query_builder import SearchQuery, build_search_queries
 from src.models import CandidateContext, Opportunity
 
@@ -20,6 +25,7 @@ logger = logging.getLogger(__name__)
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 ALLOWED_SEARCH_ENGINES: tuple[str, ...] = ("google", "brave", "duckduckgo")
 DEFAULT_SEARCH_QUERY_DELAY_SECONDS = 3.5
+DEFAULT_RESULTS_PER_PAGE = 10
 _USER_AGENT = "job-hunter/1.0 (+https://localhost)"
 
 _AD_REDIRECT_HOSTS: tuple[str, ...] = (
@@ -178,6 +184,8 @@ def search_with_ddgs(
     query: str,
     max_results: int,
     timeout_seconds: float,
+    *,
+    page: int = 1,
 ) -> list[RawSearchHit]:
     """Run web search via ``ddgs`` restricted strictly to Google, Brave, and DuckDuckGo."""
     ddgs_cls = _import_ddgs_class()
@@ -200,6 +208,7 @@ def search_with_ddgs(
         max_results=max_results,
         timeout_seconds=timeout_seconds,
         allowed_engines=allowed_engines,
+        page=page,
     )
 
     hits: list[RawSearchHit] = []
@@ -221,20 +230,30 @@ def _execute_ddgs_with_allowed_backends(
     max_results: int,
     timeout_seconds: float,
     allowed_engines: tuple[str, ...],
+    page: int = 1,
 ) -> list[dict]:
     combined_backend = ",".join(allowed_engines)
+    extra_kwargs: dict[str, int] = {"page": page} if page > 1 else {}
+
     with ddgs_cls(timeout=int(timeout_seconds)) as ddgs:
         try:
             results = list(
-                ddgs.text(query, max_results=max_results, backend=combined_backend) or []
+                ddgs.text(
+                    query,
+                    max_results=max_results,
+                    backend=combined_backend,
+                    **extra_kwargs,
+                )
+                or []
             )
             if results:
                 return results
         except Exception as exc:
             logger.debug(
-                "Combined search backend '%s' failed for %r (%s); trying allowed engines individually.",
+                "Combined search backend '%s' failed for %r page=%d (%s); trying allowed engines individually.",
                 combined_backend,
                 query,
+                page,
                 exc,
             )
 
@@ -245,15 +264,24 @@ def _execute_ddgs_with_allowed_backends(
         last_exc: Exception | None = None
         for engine in allowed_engines:
             try:
-                results = list(ddgs.text(query, max_results=max_results, backend=engine) or [])
+                results = list(
+                    ddgs.text(
+                        query,
+                        max_results=max_results,
+                        backend=engine,
+                        **extra_kwargs,
+                    )
+                    or []
+                )
                 if results:
                     return results
             except Exception as exc:
                 last_exc = exc
                 logger.debug(
-                    "Allowed search engine '%s' failed for %r: %s",
+                    "Allowed search engine '%s' failed for %r page=%d: %s",
                     engine,
                     query,
+                    page,
                     exc,
                 )
 
@@ -283,6 +311,7 @@ class WebSearchProvider:
         tavily_api_key: str = "",
         custom_queries: tuple[str, ...] = (),
         max_queries: int = 6,
+        max_pages: int = DEFAULT_MAX_PAGES,
         timeout_seconds: float = 15.0,
         query_delay_seconds: float = DEFAULT_SEARCH_QUERY_DELAY_SECONDS,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -291,6 +320,7 @@ class WebSearchProvider:
         self._tavily_api_key = tavily_api_key.strip()
         self._custom_queries = custom_queries
         self._max_queries = max_queries
+        self._max_pages = max(1, max_pages)
         self._timeout_seconds = timeout_seconds
         self._query_delay_seconds = max(0.0, query_delay_seconds)
         self._sleep_fn = sleep_fn
@@ -325,65 +355,101 @@ class WebSearchProvider:
         *,
         limit: int = DEFAULT_PER_PROVIDER_LIMIT,
     ) -> list[Opportunity]:
-        """Execute an explicit list of ``SearchQuery`` objects against allowed search engines."""
+        """Execute ``SearchQuery`` objects with multi-page depth and pacing across allowed engines."""
         if not queries:
             return []
 
         self._last_queries_run = [sq.query for sq in queries]
         backend = self._resolve_backend()
-        per_query_limit = max(2, (limit + len(queries) - 1) // len(queries))
+        supports_page = _backend_supports_page(backend)
+        base_per_query = max(2, (limit + len(queries) - 1) // len(queries))
+        scaled_per_query = max(base_per_query, DEFAULT_RESULTS_PER_PAGE * self._max_pages)
         # Over-fetch slightly so filtering out ad/search links does not starve real postings.
-        raw_fetch_limit = per_query_limit + 2
+        per_call_limit = (
+            max(DEFAULT_RESULTS_PER_PAGE, base_per_query) + 2
+            if supports_page
+            else scaled_per_query + 2
+        )
+        pages_per_query = self._max_pages if supports_page else 1
+
         opportunities: list[Opportunity] = []
         seen_urls: set[str] = set()
         failed_queries = 0
         filtered_noisy = 0
+        requests_made = 0
 
-        for query_idx, search_query in enumerate(queries):
+        for search_query in queries:
             if len(opportunities) >= limit:
                 break
-            if query_idx > 0 and self._query_delay_seconds > 0:
-                self._sleep_fn(self._query_delay_seconds)
-            try:
-                hits = backend(search_query.query, raw_fetch_limit, self._timeout_seconds)
-            except Exception as exc:
-                failed_queries += 1
-                logger.warning(
-                    "Web search query %r failed: %s",
-                    search_query.query,
-                    exc,
-                )
-                continue
 
-            for hit in hits:
-                if is_noisy_search_url(hit.url):
-                    filtered_noisy += 1
-                    logger.debug("Filtered noisy/ad search URL: %s", hit.url)
-                    continue
-                norm_url = normalize_opportunity_url(hit.url)
-                if norm_url and norm_url in seen_urls:
-                    continue
-                if norm_url:
-                    seen_urls.add(norm_url)
-                domain = urlsplit(hit.url).netloc or "Web"
-                opp_id = f"web_{hashlib.sha256((norm_url or hit.url).encode('utf-8')).hexdigest()[:12]}"
-                opportunities.append(
-                    Opportunity(
-                        id=opp_id,
-                        title=hit.title,
-                        organization=domain,
-                        apply_url=norm_url or hit.url,
-                        opportunity_description=(
-                            f"Discovered via query: {search_query.query}\n\n"
-                            f"{hit.title}\n{hit.snippet}"
-                        ),
-                        opportunity_type_hint=search_query.opportunity_type_hint,
-                        source_name=self.provider_name,
-                        metadata={"search_query": search_query.query},
-                    )
-                )
+            query_failed_all_pages = True
+            for page_num in range(1, pages_per_query + 1):
                 if len(opportunities) >= limit:
                     break
+                if requests_made > 0 and self._query_delay_seconds > 0:
+                    self._sleep_fn(self._query_delay_seconds)
+                requests_made += 1
+
+                try:
+                    if supports_page:
+                        hits = backend(
+                            search_query.query,
+                            per_call_limit,
+                            self._timeout_seconds,
+                            page=page_num,  # type: ignore[call-arg]
+                        )
+                    else:
+                        hits = backend(search_query.query, per_call_limit, self._timeout_seconds)
+                except Exception as exc:
+                    logger.warning(
+                        "Web search query %r (page %d) failed: %s",
+                        search_query.query,
+                        page_num,
+                        exc,
+                    )
+                    break
+
+                query_failed_all_pages = False
+                if not hits:
+                    break
+
+                new_urls_on_page = 0
+                for hit in hits:
+                    if is_noisy_search_url(hit.url):
+                        filtered_noisy += 1
+                        logger.debug("Filtered noisy/ad search URL: %s", hit.url)
+                        continue
+                    norm_url = normalize_opportunity_url(hit.url)
+                    if norm_url and norm_url in seen_urls:
+                        continue
+                    if norm_url:
+                        seen_urls.add(norm_url)
+                        new_urls_on_page += 1
+                    domain = urlsplit(hit.url).netloc or "Web"
+                    opp_id = f"web_{hashlib.sha256((norm_url or hit.url).encode('utf-8')).hexdigest()[:12]}"
+                    opportunities.append(
+                        Opportunity(
+                            id=opp_id,
+                            title=hit.title,
+                            organization=domain,
+                            apply_url=norm_url or hit.url,
+                            opportunity_description=(
+                                f"Discovered via query: {search_query.query}\n\n"
+                                f"{hit.title}\n{hit.snippet}"
+                            ),
+                            opportunity_type_hint=search_query.opportunity_type_hint,
+                            source_name=self.provider_name,
+                            metadata={"search_query": search_query.query, "page": page_num},
+                        )
+                    )
+                    if len(opportunities) >= limit:
+                        break
+
+                if new_urls_on_page == 0:
+                    break
+
+            if query_failed_all_pages:
+                failed_queries += 1
 
         if filtered_noisy:
             logger.info(
@@ -408,6 +474,17 @@ class WebSearchProvider:
                 api_key=api_key,
             )
         return search_with_ddgs
+
+
+def _backend_supports_page(backend: SearchBackend) -> bool:
+    """Return True if ``backend`` accepts a ``page`` keyword argument."""
+    try:
+        params = inspect.signature(backend).parameters
+        return "page" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def _import_ddgs_class():

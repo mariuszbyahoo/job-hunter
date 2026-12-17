@@ -86,6 +86,7 @@ class DiscoveryPreferences:
     remotive_category: str = ""
     target_matches: int | None = None
     max_evaluations: int | None = None
+    max_pages: int | None = None
     max_results: int | None = None
 
 
@@ -149,6 +150,7 @@ class CandidateProfile:
         raw_max_results = discovery_raw.get("max_results")
         raw_target_matches = discovery_raw.get("target_matches")
         raw_max_evaluations = discovery_raw.get("max_evaluations")
+        raw_max_pages = discovery_raw.get("max_pages")
         discovery = DiscoveryPreferences(
             enabled_providers=tuple(
                 str(x).strip()
@@ -168,6 +170,7 @@ class CandidateProfile:
             remotive_category=str(discovery_raw.get("remotive_category", "")).strip(),
             target_matches=int(raw_target_matches) if raw_target_matches is not None else None,
             max_evaluations=int(raw_max_evaluations) if raw_max_evaluations is not None else None,
+            max_pages=int(raw_max_pages) if raw_max_pages is not None else None,
             max_results=int(raw_max_results) if raw_max_results is not None else None,
         )
 

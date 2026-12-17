@@ -10,6 +10,7 @@ from src.models import CandidateContext, Opportunity
 
 DEFAULT_MAX_RESULTS = 15
 DEFAULT_PER_PROVIDER_LIMIT = 15
+DEFAULT_MAX_PAGES = 3
 DEFAULT_REMOTIVE_CATEGORY = "software-dev,product,devops-sysadmin,data"
 DEFAULT_PROVIDERS: tuple[str, ...] = (
     "remotive",
@@ -62,6 +63,7 @@ class DiscoveryConfig:
     enabled_providers: tuple[str, ...] = DEFAULT_PROVIDERS
     max_results: int = DEFAULT_MAX_RESULTS
     per_provider_limit: int = DEFAULT_PER_PROVIDER_LIMIT
+    max_pages: int = DEFAULT_MAX_PAGES
     ignore_seen: bool = False
     extra_rss_feeds: tuple[str, ...] = ()
     custom_queries: tuple[str, ...] = ()
@@ -76,6 +78,8 @@ class DiscoveryConfig:
             raise ValueError(
                 f"per_provider_limit must be at least 1, got {self.per_provider_limit}."
             )
+        if self.max_pages < 1:
+            raise ValueError(f"max_pages must be at least 1, got {self.max_pages}.")
 
 
 @dataclass(frozen=True)

@@ -7,6 +7,7 @@ import argparse
 import logging
 import sys
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 
 from google import genai
@@ -15,7 +16,12 @@ from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
 from src.candidate_loader import CandidateLoader
-from src.config import AppConfig, ConfigurationError, DEFAULT_HTTP_TIMEOUT_SECONDS
+from src.config import (
+    AppConfig,
+    ConfigurationError,
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    DEFAULT_LOG_DIR,
+)
 from src.discovery.base import DiscoveryConfig, normalize_opportunity_url
 from src.discovery.orchestrator import OpportunityDiscovery, build_default_providers
 from src.discovery.query_expander import QueryExpander, QueryExpansionError
@@ -89,6 +95,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Maximum iterative discovery + LLM query-expansion rounds per run "
             "(default: 4)."
         ),
+    )
+    discovery_group.add_argument(
+        "--max-pages",
+        type=int,
+        default=None,
+        help="Maximum pages per paginated discovery provider (default: 3).",
     )
     discovery_group.add_argument(
         "--max-results",
@@ -220,11 +232,65 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Evaluate opportunities and print structured reports without launching Chromium.",
     )
     runtime_group.add_argument(
+        "--log-dir",
+        type=Path,
+        default=DEFAULT_LOG_DIR,
+        help="Directory for timestamped run log files (default: logs).",
+    )
+    runtime_group.add_argument(
         "--verbose",
         action="store_true",
         help="Enable debug logging.",
     )
     return parser
+
+
+def configure_logging(
+    *,
+    log_dir: Path = DEFAULT_LOG_DIR,
+    verbose: bool = False,
+    now: datetime | None = None,
+) -> Path:
+    """Configure dual console + persistent timestamped file logging under ``logs/``."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    stamp = (now or datetime.now()).strftime("%Y%m%d-%H%M%S")
+    log_path = log_dir / f"job-hunter-{stamp}.log"
+    level = logging.DEBUG if verbose else logging.INFO
+
+    root_logger = logging.getLogger()
+    for handler in list(root_logger.handlers):
+        root_logger.removeHandler(handler)
+        try:
+            handler.close()
+        except Exception:
+            pass
+
+    root_logger.setLevel(level)
+
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(level)
+    console_handler.setFormatter(logging.Formatter("%(levelname)s: %(message)s"))
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setLevel(level)
+    file_handler.setFormatter(
+        logging.Formatter(
+            "%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
+
+    root_logger.addHandler(console_handler)
+    root_logger.addHandler(file_handler)
+
+    if not verbose:
+        # Suppress benign PDF font CMap warnings and verbose HTTP client chatter.
+        logging.getLogger("pypdf").setLevel(logging.ERROR)
+        logging.getLogger("httpx").setLevel(logging.WARNING)
+        logging.getLogger("httpcore").setLevel(logging.WARNING)
+        logging.getLogger("google_genai").setLevel(logging.WARNING)
+
+    return log_path
 
 
 def build_manual_source(args: argparse.Namespace) -> OpportunitySource | None:
@@ -266,6 +332,7 @@ def build_discovery_config(
     candidate_context: CandidateContext,
     cli_providers: str,
     cli_max_results: int | None,
+    cli_max_pages: int | None = None,
 ) -> DiscoveryConfig:
     """Merge CLI flags, .env settings, and optional candidate.json discovery preferences."""
     profile_disc = (
@@ -292,6 +359,13 @@ def build_discovery_config(
     else:
         resolved_pool_size = config.max_evaluations
 
+    if cli_max_pages is not None:
+        resolved_max_pages = cli_max_pages
+    elif profile_disc is not None and profile_disc.max_pages is not None:
+        resolved_max_pages = profile_disc.max_pages
+    else:
+        resolved_max_pages = config.max_pages
+
     resolved_remotive_category = (
         profile_disc.remotive_category
         if (profile_disc is not None and profile_disc.remotive_category)
@@ -302,6 +376,7 @@ def build_discovery_config(
         enabled_providers=enabled_providers,
         max_results=resolved_pool_size,
         per_provider_limit=max(resolved_pool_size, 50),
+        max_pages=resolved_max_pages,
         ignore_seen=config.ignore_seen,
         extra_rss_feeds=profile_disc.extra_rss_feeds if profile_disc is not None else (),
         custom_queries=profile_disc.custom_queries if profile_disc is not None else (),
@@ -334,16 +409,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
-        format="%(levelname)s: %(message)s",
-    )
-    if not args.verbose:
-        # Suppress benign PDF font CMap warnings and verbose HTTP client chatter.
-        logging.getLogger("pypdf").setLevel(logging.ERROR)
-        logging.getLogger("httpx").setLevel(logging.WARNING)
-        logging.getLogger("httpcore").setLevel(logging.WARNING)
-        logging.getLogger("google_genai").setLevel(logging.WARNING)
+    log_path = configure_logging(log_dir=args.log_dir, verbose=args.verbose)
+    logging.info("Logging run output to %s", log_path)
 
     try:
         cli_provider_tuple = (
@@ -357,6 +424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_matches=args.target_matches,
             max_evaluations=args.max_evaluations,
             max_rounds=args.max_rounds,
+            max_pages=args.max_pages,
             max_results=args.max_results,
             min_request_interval_seconds=args.min_request_interval,
             cv_text_path=args.cv_text,
@@ -394,6 +462,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 candidate_context=candidate_context,
                 cli_providers=args.providers,
                 cli_max_results=args.max_evaluations or args.max_results,
+                cli_max_pages=args.max_pages,
             )
             providers = build_default_providers(discovery_cfg)
             for provider in providers:
@@ -412,6 +481,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(target_matches={config.target_matches}, "
                 f"max_evaluations={discovery_cfg.max_results}, "
                 f"max_rounds={config.max_rounds}, "
+                f"max_pages={discovery_cfg.max_pages}, "
                 f"ignore_seen={discovery_cfg.ignore_seen})"
             )
             disc_result = discovery.discover(candidate_context)
@@ -422,13 +492,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             counts_str = ", ".join(
                 f"{name}={count}" for name, count in disc_result.provider_counts.items()
             )
-            print(
+            summary_line = (
                 f"Discovery summary: {len(discovered_opportunities)} selected | "
                 f"raw=[{counts_str}] | duplicates={disc_result.duplicate_count} | "
                 f"skipped_seen={disc_result.skipped_seen_count}"
             )
+            logging.info(summary_line)
+            print(summary_line)
             if disc_result.provider_errors:
                 for name, err in disc_result.provider_errors.items():
+                    logging.warning("Discovery provider '%s' failed: %s", name, err)
                     print(f"  [WARN] Provider '{name}' failed: {err}")
 
         if manual_source is not None:

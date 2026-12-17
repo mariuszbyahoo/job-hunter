@@ -21,6 +21,7 @@ pw_chrome_profile/
 candidate.json
 *.pdf
 cv.txt
+logs/
 *.log
 .DS_Store
 AGENTS.md

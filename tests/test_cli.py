@@ -173,6 +173,8 @@ class TestCliHelpersAndMain(unittest.TestCase):
                         str(cand_json),
                         "--seen-db",
                         str(seen_db),
+                        "--log-dir",
+                        str(root / "logs"),
                         "--evaluate-only",
                     ]
                 )
@@ -225,6 +227,8 @@ class TestCliHelpersAndMain(unittest.TestCase):
                         "id_1",
                         "--candidate-json",
                         str(cand_json),
+                        "--log-dir",
+                        str(root / "logs"),
                         "--evaluate-only",
                     ]
                 )
@@ -240,6 +244,8 @@ class TestCliHelpersAndMain(unittest.TestCase):
                         "does_not_exist",
                         "--candidate-json",
                         str(cand_json),
+                        "--log-dir",
+                        str(root / "logs"),
                         "--evaluate-only",
                     ]
                 )
@@ -269,6 +275,8 @@ class TestCliHelpersAndMain(unittest.TestCase):
                         str(cand_json),
                         "--seen-db",
                         str(root / "seen2.db"),
+                        "--log-dir",
+                        str(root / "logs"),
                         "--evaluate-only",
                     ]
                 )
@@ -279,14 +287,62 @@ class TestCliHelpersAndMain(unittest.TestCase):
                 mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False),
                 mock.patch.object(CLI.AppConfig, "from_env", side_effect=KeyboardInterrupt),
             ):
-                self.assertEqual(CLI.main(["--evaluate-only"]), 130)
+                self.assertEqual(CLI.main(["--log-dir", str(root / "logs"), "--evaluate-only"]), 130)
 
             with (
                 mock.patch.dict("os.environ", {"GEMINI_API_KEY": "test-key"}, clear=False),
                 mock.patch.object(CLI.AppConfig, "from_env", side_effect=RuntimeError("boom")),
             ):
-                self.assertEqual(CLI.main(["--evaluate-only"]), 1)
-                self.assertEqual(CLI.main(["--evaluate-only", "--verbose"]), 1)
+                self.assertEqual(CLI.main(["--log-dir", str(root / "logs"), "--evaluate-only"]), 1)
+                self.assertEqual(
+                    CLI.main(["--log-dir", str(root / "logs"), "--evaluate-only", "--verbose"]), 1
+                )
+
+    def test_configure_logging_creates_timestamped_log_file_and_writes_formatted_records(self) -> None:
+        import logging
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            log_dir = Path(tmp_dir) / "logs"
+            fixed_time = datetime(2026, 12, 17, 3, 45, 12)
+            log_path = CLI.configure_logging(log_dir=log_dir, verbose=False, now=fixed_time)
+
+            try:
+                self.assertTrue(log_dir.is_dir())
+                self.assertTrue(log_path.is_file())
+                self.assertEqual(log_path.name, "job-hunter-20261217-034512.log")
+
+                test_logger = logging.getLogger("test.persistent_file")
+                test_logger.info("Discovery summary: 5 selected | qualified=2")
+                for handler in logging.getLogger().handlers:
+                    handler.flush()
+
+                contents = log_path.read_text(encoding="utf-8")
+                self.assertIn("INFO", contents)
+                self.assertIn("Discovery summary: 5 selected | qualified=2", contents)
+            finally:
+                # Close and detach temporary file handler cleanly.
+                root_logger = logging.getLogger()
+                for handler in list(root_logger.handlers):
+                    if isinstance(handler, logging.FileHandler):
+                        handler.close()
+                        root_logger.removeHandler(handler)
+
+    def test_cli_max_pages_flag_flows_into_discovery_config(self) -> None:
+        parser = CLI.build_arg_parser()
+        args = parser.parse_args(["--discover", "--max-pages", "5"])
+        self.assertEqual(args.max_pages, 5)
+
+        cfg = AppConfig(gemini_api_key="k", max_pages=5)
+        ctx = CandidateContext(profile=None, resume_text="Python")
+        disc_cfg = CLI.build_discovery_config(
+            config=cfg,
+            candidate_context=ctx,
+            cli_providers="",
+            cli_max_results=None,
+            cli_max_pages=5,
+        )
+        self.assertEqual(disc_cfg.max_pages, 5)
 
 
 if __name__ == "__main__":

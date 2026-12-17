@@ -7,12 +7,14 @@ import html
 import json
 import logging
 import re
+import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
 from src.discovery.base import (
+    DEFAULT_MAX_PAGES,
     DEFAULT_PER_PROVIDER_LIMIT,
     DEFAULT_REMOTIVE_CATEGORY,
     normalize_opportunity_url,
@@ -24,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
 ARBEITNOW_API_URL = "https://www.arbeitnow.com/api/job-board-api"
+DEFAULT_ARBEITNOW_PAGE_DELAY_SECONDS = 1.0
 DEFAULT_WWR_RSS_FEEDS: tuple[str, ...] = (
     "https://weworkremotely.com/categories/remote-programming-jobs.rss",
     "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss",
@@ -210,15 +213,21 @@ class RemotiveProvider:
 
 
 class ArbeitnowProvider:
-    """Discovers European and remote software engineering roles via the public Arbeitnow API."""
+    """Discovers European and remote software engineering roles via the paginated Arbeitnow API."""
 
     def __init__(
         self,
         *,
         timeout_seconds: float = 15.0,
+        max_pages: int = DEFAULT_MAX_PAGES,
+        page_delay_seconds: float = DEFAULT_ARBEITNOW_PAGE_DELAY_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
         json_fetcher: JsonFetcher = fetch_json_url,
     ) -> None:
         self._timeout_seconds = timeout_seconds
+        self._max_pages = max(1, max_pages)
+        self._page_delay_seconds = max(0.0, page_delay_seconds)
+        self._sleep_fn = sleep_fn
         self._json_fetcher = json_fetcher
 
     @property
@@ -232,66 +241,96 @@ class ArbeitnowProvider:
         limit: int = DEFAULT_PER_PROVIDER_LIMIT,
     ) -> list[Opportunity]:
         del candidate_context
-        payload = self._json_fetcher(ARBEITNOW_API_URL, self._timeout_seconds)
-        raw_jobs = payload.get("data", []) if isinstance(payload, dict) else []
-
         results: list[Opportunity] = []
-        for raw in raw_jobs:
+        seen_urls: set[str] = set()
+
+        for page_num in range(1, self._max_pages + 1):
             if len(results) >= limit:
                 break
-            if not isinstance(raw, dict):
-                continue
-            raw_tags = raw.get("tags") or []
-            requirements = (
-                tuple(str(tag).strip() for tag in raw_tags if str(tag).strip())
-                if isinstance(raw_tags, list)
-                else ()
-            )
-            if is_strictly_non_tech_tags(requirements):
-                logger.debug(
-                    "Skipping Arbeitnow non-IT listing with tags=%s (%r).",
-                    requirements,
-                    raw.get("title"),
-                )
-                continue
-            apply_url = str(raw.get("url") or "").strip()
-            description = _clean_html(str(raw.get("description") or ""))
-            if not apply_url or not description:
-                continue
+            if page_num > 1 and self._page_delay_seconds > 0:
+                self._sleep_fn(self._page_delay_seconds)
 
-            title = str(raw.get("title") or "Untitled Role").strip()
-            company = str(raw.get("company_name") or "Unknown").strip()
-            location = str(raw.get("location") or "").strip()
-            if raw.get("remote") and "remote" not in location.lower():
-                location = f"{location} (Remote)".strip() if location else "Remote"
+            url = f"{ARBEITNOW_API_URL}?page={page_num}"
+            try:
+                payload = self._json_fetcher(url, self._timeout_seconds)
+            except Exception as exc:
+                if page_num == 1:
+                    raise
+                logger.warning("Arbeitnow page %d fetch failed; stopping pagination: %s", page_num, exc)
+                break
 
-            raw_job_types = raw.get("job_types") or []
-            engagement = (
-                ", ".join(str(x).strip() for x in raw_job_types if str(x).strip())
-                if isinstance(raw_job_types, list)
-                else ""
-            )
-            type_hint: OpportunityTypeHint = (
-                "freelance_gig"
-                if any(token in engagement.lower() for token in ("freelance", "contract"))
-                else "software_engineer"
-            )
-            slug = str(raw.get("slug") or _stable_hash(apply_url)).strip()
-            results.append(
-                Opportunity(
-                    id=f"arbeitnow_{slug}",
-                    title=title,
-                    organization=company,
-                    apply_url=apply_url,
-                    opportunity_description=description,
-                    opportunity_type_hint=type_hint,
-                    location=location,
-                    engagement_model=engagement,
-                    source_name=self.provider_name,
-                    requirements=requirements,
+            raw_jobs = payload.get("data", []) if isinstance(payload, dict) else []
+            if not raw_jobs:
+                break
+
+            new_urls_on_page = 0
+            for raw in raw_jobs:
+                if len(results) >= limit:
+                    break
+                if not isinstance(raw, dict):
+                    continue
+                apply_url = str(raw.get("url") or "").strip()
+                norm_url = normalize_opportunity_url(apply_url)
+                if norm_url and norm_url in seen_urls:
+                    continue
+                if norm_url:
+                    seen_urls.add(norm_url)
+                    new_urls_on_page += 1
+
+                raw_tags = raw.get("tags") or []
+                requirements = (
+                    tuple(str(tag).strip() for tag in raw_tags if str(tag).strip())
+                    if isinstance(raw_tags, list)
+                    else ()
                 )
-            )
-        return results
+                if is_strictly_non_tech_tags(requirements):
+                    logger.debug(
+                        "Skipping Arbeitnow non-IT listing with tags=%s (%r).",
+                        requirements,
+                        raw.get("title"),
+                    )
+                    continue
+                description = _clean_html(str(raw.get("description") or ""))
+                if not apply_url or not description:
+                    continue
+
+                title = str(raw.get("title") or "Untitled Role").strip()
+                company = str(raw.get("company_name") or "Unknown").strip()
+                location = str(raw.get("location") or "").strip()
+                if raw.get("remote") and "remote" not in location.lower():
+                    location = f"{location} (Remote)".strip() if location else "Remote"
+
+                raw_job_types = raw.get("job_types") or []
+                engagement = (
+                    ", ".join(str(x).strip() for x in raw_job_types if str(x).strip())
+                    if isinstance(raw_job_types, list)
+                    else ""
+                )
+                type_hint: OpportunityTypeHint = (
+                    "freelance_gig"
+                    if any(token in engagement.lower() for token in ("freelance", "contract"))
+                    else "software_engineer"
+                )
+                slug = str(raw.get("slug") or _stable_hash(apply_url)).strip()
+                results.append(
+                    Opportunity(
+                        id=f"arbeitnow_{slug}",
+                        title=title,
+                        organization=company,
+                        apply_url=norm_url or apply_url,
+                        opportunity_description=description,
+                        opportunity_type_hint=type_hint,
+                        location=location,
+                        engagement_model=engagement,
+                        source_name=self.provider_name,
+                        requirements=requirements,
+                    )
+                )
+
+            if new_urls_on_page == 0:
+                break
+
+        return results[:limit]
 
 
 class WeWorkRemotelyProvider:

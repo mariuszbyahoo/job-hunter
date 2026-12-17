@@ -124,6 +124,8 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
         )
 
         arbeitnow = ArbeitnowProvider(
+            max_pages=1,
+            page_delay_seconds=0.0,
             json_fetcher=lambda _url, _timeout: {
                 "data": [
                     {
@@ -679,6 +681,155 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
         self.assertEqual(len(requested_urls), 4)
         self.assertEqual({item.id for item in items}, {"remotive_101", "remotive_102", "remotive_103"})
         self.assertGreaterEqual(DEFAULT_SEARCH_QUERY_DELAY_SECONDS, 3.5)
+
+    def test_arbeitnow_paginates_deduplicates_and_stops_on_empty_duplicate_or_cap(self) -> None:
+        ctx = _sample_context()
+
+        # 1. Stops at max_pages=3, sleeps between pages, deduplicates overlapping item.
+        urls_seen: list[str] = []
+        sleeps: list[float] = []
+
+        def paged_fetcher(url: str, _timeout: float):
+            urls_seen.append(url)
+            if "page=1" in url:
+                return {
+                    "data": [
+                        {"slug": "j1", "title": "Dev 1", "company_name": "C1", "url": "https://arbeitnow.com/view/j1", "description": "Python APIs.", "remote": True, "location": "Remote", "tags": ["Python"]},
+                        {"slug": "j2", "title": "Dev 2", "company_name": "C2", "url": "https://arbeitnow.com/view/j2", "description": ".NET APIs.", "remote": True, "location": "Remote", "tags": [".NET"]},
+                    ]
+                }
+            if "page=2" in url:
+                return {
+                    "data": [
+                        {"slug": "j2", "title": "Dev 2 dup", "company_name": "C2", "url": "https://arbeitnow.com/view/j2/", "description": ".NET APIs.", "remote": True, "location": "Remote", "tags": [".NET"]},
+                        {"slug": "j3", "title": "Dev 3", "company_name": "C3", "url": "https://arbeitnow.com/view/j3", "description": "React UI.", "remote": True, "location": "Remote", "tags": ["React"]},
+                    ]
+                }
+            if "page=3" in url:
+                return {
+                    "data": [
+                        {"slug": "j4", "title": "Dev 4", "company_name": "C4", "url": "https://arbeitnow.com/view/j4", "description": "Docker CI.", "remote": True, "location": "Remote", "tags": ["Docker"]},
+                    ]
+                }
+            return {"data": []}
+
+        provider = ArbeitnowProvider(
+            max_pages=3,
+            page_delay_seconds=0.5,
+            sleep_fn=sleeps.append,
+            json_fetcher=paged_fetcher,
+        )
+        items = provider.discover(ctx, limit=10)
+        self.assertEqual([i.id for i in items], ["arbeitnow_j1", "arbeitnow_j2", "arbeitnow_j3", "arbeitnow_j4"])
+        self.assertEqual(len(urls_seen), 3)
+        self.assertTrue(all(f"page={n}" in u for n, u in enumerate(urls_seen, start=1)))
+        self.assertEqual(sleeps, [0.5, 0.5])
+
+        # 2. Stops early on empty page (page 2 empty -> never fetches page 3).
+        empty_urls: list[str] = []
+
+        def empty_p2_fetcher(url: str, _timeout: float):
+            empty_urls.append(url)
+            if "page=1" in url:
+                return {"data": [{"slug": "a1", "title": "Dev 1", "company_name": "C1", "url": "https://arbeitnow.com/view/a1", "description": "APIs.", "remote": True, "location": "Remote", "tags": ["Python"]}]}
+            return {"data": []}
+
+        items_empty = ArbeitnowProvider(
+            max_pages=4,
+            page_delay_seconds=0.0,
+            json_fetcher=empty_p2_fetcher,
+        ).discover(ctx, limit=10)
+        self.assertEqual(len(items_empty), 1)
+        self.assertEqual(len(empty_urls), 2)
+
+        # 3. Stops early on duplicate-only page (page 2 repeats page 1 -> never fetches page 3).
+        dup_urls: list[str] = []
+
+        def dup_only_fetcher(url: str, _timeout: float):
+            dup_urls.append(url)
+            return {"data": [{"slug": "same", "title": "Same", "company_name": "C1", "url": "https://arbeitnow.com/view/same", "description": "APIs.", "remote": True, "location": "Remote", "tags": ["Python"]}]}
+
+        items_dup = ArbeitnowProvider(
+            max_pages=4,
+            page_delay_seconds=0.0,
+            json_fetcher=dup_only_fetcher,
+        ).discover(ctx, limit=10)
+        self.assertEqual(len(items_dup), 1)
+        self.assertEqual(len(dup_urls), 2)
+
+        # 4. Stops early when limit is reached on page 1.
+        limit_urls: list[str] = []
+
+        def limit_fetcher(url: str, _timeout: float):
+            limit_urls.append(url)
+            return {
+                "data": [
+                    {"slug": f"k{n}", "title": f"Dev {n}", "company_name": "C", "url": f"https://arbeitnow.com/view/k{n}", "description": "APIs.", "remote": True, "location": "Remote", "tags": ["Python"]}
+                    for n in range(5)
+                ]
+            }
+
+        items_lim = ArbeitnowProvider(
+            max_pages=3,
+            page_delay_seconds=0.0,
+            json_fetcher=limit_fetcher,
+        ).discover(ctx, limit=2)
+        self.assertEqual(len(items_lim), 2)
+        self.assertEqual(len(limit_urls), 1)
+
+    def test_web_search_provider_supports_max_pages_scaling_and_page_pagination(self) -> None:
+        ctx = _sample_context()
+
+        # 1. Non-paged backend gets max_results scaled proportionally to max_pages.
+        seen_max_results: list[int] = []
+
+        def non_paged_backend(query: str, max_res: int, _timeout: float) -> list[RawSearchHit]:
+            del query
+            seen_max_results.append(max_res)
+            return [
+                RawSearchHit(
+                    title="Remote .NET Role",
+                    url="https://boards.greenhouse.io/acme/jobs/1",
+                    snippet="Build .NET APIs remotely.",
+                )
+            ]
+
+        WebSearchProvider(
+            max_queries=1,
+            max_pages=3,
+            query_delay_seconds=0.0,
+            search_backend=non_paged_backend,
+        ).discover(ctx, limit=30)
+        self.assertGreaterEqual(seen_max_results[0], 30)
+
+        # 2. Page-aware backend iterates page=1..max_pages, deduplicates, and stops early on empty page.
+        requested_pages: list[int] = []
+
+        def paged_backend(query: str, max_res: int, _timeout: float, *, page: int = 1) -> list[RawSearchHit]:
+            del query, max_res
+            requested_pages.append(page)
+            if page == 1:
+                return [
+                    RawSearchHit("Job 1", "https://boards.greenhouse.io/acme/jobs/1", "Python APIs"),
+                ]
+            if page == 2:
+                return [
+                    RawSearchHit("Job 1 dup", "https://boards.greenhouse.io/acme/jobs/1/", "Python APIs"),
+                    RawSearchHit("Job 2", "https://boards.greenhouse.io/acme/jobs/2", "Stripe webhooks"),
+                ]
+            return []
+
+        items = WebSearchProvider(
+            max_queries=1,
+            max_pages=4,
+            query_delay_seconds=0.0,
+            search_backend=paged_backend,  # type: ignore[arg-type]
+        ).discover(ctx, limit=20)
+        self.assertEqual([i.apply_url for i in items], [
+            "https://boards.greenhouse.io/acme/jobs/1",
+            "https://boards.greenhouse.io/acme/jobs/2",
+        ])
+        self.assertEqual(requested_pages, [1, 2, 3])
 
 
 if __name__ == "__main__":

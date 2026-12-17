@@ -12,6 +12,7 @@ DEFAULT_MAX_STEPS = 8
 DEFAULT_TARGET_MATCHES = 10
 DEFAULT_MAX_EVALUATIONS = 50
 DEFAULT_MAX_ROUNDS = 4
+DEFAULT_MAX_PAGES = 3
 DEFAULT_MAX_RESULTS = 50
 DEFAULT_MIN_REQUEST_INTERVAL_SECONDS = 4.5
 DEFAULT_EVALUATION_TEMPERATURE = 0.15
@@ -23,6 +24,7 @@ DEFAULT_CANDIDATE_PATH = Path("candidate.json")
 DEFAULT_OPPORTUNITIES_PATH = Path("data/opportunities.sample.json")
 DEFAULT_CHROME_PROFILE_DIR = Path("pw_chrome_profile")
 DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
+DEFAULT_LOG_DIR = Path("logs")
 DEFAULT_REMOTIVE_CATEGORY = "software-dev,product,devops-sysadmin,data"
 DEFAULT_DISCOVERY_PROVIDERS: tuple[str, ...] = (
     "remotive",
@@ -52,6 +54,7 @@ class AppConfig:
     target_matches: int = DEFAULT_TARGET_MATCHES
     max_evaluations: int = DEFAULT_MAX_EVALUATIONS
     max_rounds: int = DEFAULT_MAX_ROUNDS
+    max_pages: int = DEFAULT_MAX_PAGES
     max_results: int = DEFAULT_MAX_RESULTS
     min_request_interval_seconds: float = DEFAULT_MIN_REQUEST_INTERVAL_SECONDS
     cv_text_path: Path | None = DEFAULT_CV_TEXT_PATH
@@ -87,6 +90,8 @@ class AppConfig:
             )
         if self.max_rounds < 1:
             raise ConfigurationError(f"max_rounds must be at least 1, got {self.max_rounds}.")
+        if self.max_pages < 1:
+            raise ConfigurationError(f"max_pages must be at least 1, got {self.max_pages}.")
         if self.max_results < 1:
             raise ConfigurationError(
                 f"max_results must be at least 1, got {self.max_results}."
@@ -107,6 +112,7 @@ class AppConfig:
         target_matches: int | None = None,
         max_evaluations: int | None = None,
         max_rounds: int | None = None,
+        max_pages: int | None = None,
         max_results: int | None = None,
         min_request_interval_seconds: float | None = None,
         cv_text_path: Path | None = None,
@@ -159,6 +165,11 @@ class AppConfig:
             if max_rounds is not None
             else _parse_int_env("MAX_ROUNDS", DEFAULT_MAX_ROUNDS)
         )
+        resolved_max_pages = (
+            max_pages
+            if max_pages is not None
+            else _parse_int_env("MAX_PAGES", DEFAULT_MAX_PAGES)
+        )
         resolved_min_interval = (
             min_request_interval_seconds
             if min_request_interval_seconds is not None
@@ -189,6 +200,7 @@ class AppConfig:
             target_matches=resolved_target_matches,
             max_evaluations=resolved_max_evaluations,
             max_rounds=resolved_max_rounds,
+            max_pages=resolved_max_pages,
             max_results=resolved_max_results,
             min_request_interval_seconds=resolved_min_interval,
             cv_text_path=cv_text_path if cv_text_path is not None else env_cv_text,

@@ -312,12 +312,23 @@ class ApplicationRunner:
             min_score=self._config.min_score,
         )
         passed_gate = passes_application_gate(evaluation, self._config.min_score)
+        decision_label = "pass" if passed_gate else "reject"
+        logger.info(
+            "Evaluated '%s' (%s) [%s]: score=%d/100 decision=%s type=%s | %s",
+            opportunity.title,
+            opportunity.organization,
+            opportunity.apply_url,
+            evaluation.fit_score,
+            decision_label,
+            evaluation.opportunity_type,
+            evaluation.summary,
+        )
         if self._seen_store is not None:
             # Persist both pass and reject decisions so evaluated listings are not re-evaluated.
             self._seen_store.mark_seen(
                 opportunity,
                 fit_score=evaluation.fit_score,
-                decision="pass" if passed_gate else "reject",
+                decision=decision_label,
             )
         _print_evaluation_report(evaluation, min_score=self._config.min_score)
 

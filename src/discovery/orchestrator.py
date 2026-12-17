@@ -31,7 +31,10 @@ def build_default_providers(config: DiscoveryConfig) -> list[OpportunityProvider
             category=config.remotive_category,
             timeout_seconds=config.http_timeout_seconds,
         ),
-        "arbeitnow": ArbeitnowProvider(timeout_seconds=config.http_timeout_seconds),
+        "arbeitnow": ArbeitnowProvider(
+            timeout_seconds=config.http_timeout_seconds,
+            max_pages=config.max_pages,
+        ),
         "weworkremotely": WeWorkRemotelyProvider(
             extra_feed_urls=config.extra_rss_feeds,
             timeout_seconds=config.http_timeout_seconds,
@@ -39,6 +42,7 @@ def build_default_providers(config: DiscoveryConfig) -> list[OpportunityProvider
         "web_search": WebSearchProvider(
             tavily_api_key=config.tavily_api_key,
             custom_queries=config.custom_queries,
+            max_pages=config.max_pages,
             timeout_seconds=config.http_timeout_seconds,
         ),
     }

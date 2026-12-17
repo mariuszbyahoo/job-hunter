@@ -62,6 +62,7 @@ class FormPlanner:
         evaluation: OpportunityEvaluation,
         previous_steps: Sequence[str] = (),
         filled_fields_count: int = 0,
+        vault_has_credentials_for_domain: bool = False,
     ) -> StepPlan:
         """Ask Gemini for the next structured ``StepPlan`` given current page state."""
         prompt = self._build_prompt(
@@ -71,6 +72,7 @@ class FormPlanner:
             evaluation=evaluation,
             previous_steps=previous_steps,
             filled_fields_count=filled_fields_count,
+            vault_has_credentials_for_domain=vault_has_credentials_for_domain,
         )
         image_part = types.Part.from_bytes(data=screenshot_bytes, mime_type="image/png")
 
@@ -106,6 +108,7 @@ class FormPlanner:
         evaluation: OpportunityEvaluation,
         previous_steps: Sequence[str],
         filled_fields_count: int = 0,
+        vault_has_credentials_for_domain: bool = False,
     ) -> str:
         controls_json = json.dumps(
             [control.to_prompt_dict() for control in controls],
@@ -136,7 +139,11 @@ class FormPlanner:
             (
                 "=== FORM SESSION PROGRESS ===\n"
                 f"filled_fields_count: {filled_fields_count}\n"
-                f"Guardrail mode: {apply_stage_note}"
+                f"vault_has_credentials_for_domain: {str(vault_has_credentials_for_domain).lower()}\n"
+                f"Guardrail mode: {apply_stage_note}\n"
+                "Credential vault rule: when `vault_has_credentials_for_domain` is `true` and a login "
+                "form is visible, emit `action=\"fill_credential\"` with `value=\"username\"` or "
+                "`value=\"password\"` (never guess or fabricate passwords)."
             ),
             f"=== PREVIOUS ACTIONS TAKEN ON THIS FORM ===\n{history_block}",
             f"=== AVAILABLE PDF FOR upload_cv ===\n{pdf_status}",

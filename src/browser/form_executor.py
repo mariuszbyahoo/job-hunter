@@ -15,6 +15,7 @@ from src.schemas import FormAction
 
 if TYPE_CHECKING:
     from playwright.sync_api import Frame, Locator, Page
+    from src.vault import CredentialVault
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +35,11 @@ class FormExecutor:
         *,
         action_wait_ms: int = DEFAULT_ACTION_SETTLE_WAIT_MS,
         navigation_wait_ms: int = DEFAULT_NAVIGATION_WAIT_MS,
+        vault: CredentialVault | None = None,
     ) -> None:
         self._action_wait_ms = action_wait_ms
         self._navigation_wait_ms = navigation_wait_ms
+        self._vault = vault
         self._active_page: Page | None = None
 
     @property
@@ -191,7 +194,7 @@ class FormExecutor:
                 is_navigation_click=is_navigation_click,
             )
             if len(executed) > before_count:
-                if action.action in {"fill", "select", "upload_cv"}:
+                if action.action in {"fill", "fill_credential", "select", "upload_cv"}:
                     filled_delta += 1
                 elif action.action == "click":
                     new_page = _find_newly_opened_page(page, pages_before)
@@ -247,6 +250,14 @@ class FormExecutor:
             if action.action == "fill" and action.value is not None:
                 locator.fill(action.value)
                 executed.append(f"fill({meta.field_id})")
+            elif action.action == "fill_credential":
+                self._execute_fill_credential(
+                    page=page,
+                    locator=locator,
+                    meta=meta,
+                    kind=action.value,
+                    executed=executed,
+                )
             elif action.action == "select" and action.value is not None:
                 self._select_native_option(
                     locator=locator,
@@ -270,6 +281,41 @@ class FormExecutor:
                 meta.label or meta.name,
                 exc,
             )
+
+    def _execute_fill_credential(
+        self,
+        *,
+        page: Page,
+        locator: Locator,
+        meta: ControlMetadata,
+        kind: str | None,
+        executed: list[str],
+    ) -> None:
+        """Fill username/password from local CredentialVault without logging secret values."""
+        if kind not in {"username", "password"}:
+            logger.warning(
+                "Skipping fill_credential on %s: invalid credential kind %r.",
+                meta.field_id,
+                kind,
+            )
+            return
+        if self._vault is None:
+            logger.warning(
+                "Skipping fill_credential on %s: no CredentialVault configured.",
+                meta.field_id,
+            )
+            return
+        cred = self._vault.get_credential(getattr(page, "url", ""))
+        if cred is None:
+            logger.warning(
+                "Skipping fill_credential on %s: no stored credentials for current domain.",
+                meta.field_id,
+            )
+            return
+        secret_value = cred.username if kind == "username" else cred.password
+        locator.fill(secret_value)
+        logger.info("Filled %s from local credential vault on %s.", kind, meta.field_id)
+        executed.append(f"fill_credential({meta.field_id}, kind={kind})")
 
     def _wait_for_navigation_or_settle(self, page: Page, *, is_navigation: bool) -> None:
         """Wait briefly for DOM load state (on navigation) and UI settle timeout."""

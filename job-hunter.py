@@ -32,6 +32,7 @@ from src.models import CandidateContext, Opportunity, OpportunityTypeHint
 from src.notifier import MacOSNotifier
 from src.prefilter import OpportunityPreFilter, PreFilterConfig
 from src.runner import ApplicationRunner
+from src.vault import CredentialVault
 from src.sources import (
     CompositeOpportunitySource,
     FeedOpportunitySource,
@@ -583,6 +584,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if use_autonomous_discovery
             else None
         )
+        vault = CredentialVault(
+            key_path=config.vault_key_path,
+            vault_path=config.vault_file_path,
+        )
         runner = ApplicationRunner(
             config=config,
             evaluator=OpportunityEvaluator(
@@ -592,10 +597,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             planner=FormPlanner(client, model=config.gemini_model),
             inspector=DomInspector(),
-            executor=FormExecutor(),
+            executor=FormExecutor(vault=vault),
             notifier=MacOSNotifier(),
             seen_store=seen_store,
             prefilter=prefilter,
+            vault=vault,
         )
         runner.run_all(
             opportunities,

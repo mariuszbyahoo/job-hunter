@@ -2,6 +2,10 @@
 .env
 .env.*
 !.env.example
+vault.key
+*.key
+*.enc
+credentials.enc
 
 # Python virtual environments & caches
 .venv/

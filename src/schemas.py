@@ -50,7 +50,7 @@ class FormAction(BaseModel):
     )
     value: str | None = Field(
         default=None,
-        description="Text to enter, native <select> option label/value, or visible text of a custom dropdown option.",
+        description="Text to enter, 'username'/'password' for fill_credential, native <select> option label/value, or visible text of a custom dropdown option.",
     )
     reasoning: str = Field(
         description="Short explanation of why this action is accurate and truthful based on CV and candidate profile."

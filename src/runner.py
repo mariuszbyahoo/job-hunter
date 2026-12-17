@@ -23,6 +23,7 @@ from src.models import CandidateContext, Opportunity
 from src.notifier import Notifier
 from src.prefilter import OpportunityPreFilter
 from src.schemas import FormAction, OpportunityEvaluation
+from src.vault import CredentialVault
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +86,7 @@ class ApplicationRunner:
         notifier: Notifier,
         seen_store: SeenOpportunityStore | None = None,
         prefilter: OpportunityPreFilter | None = None,
+        vault: CredentialVault | None = None,
         input_fn: Callable[[str], str] = input,
     ) -> None:
         self._config = config
@@ -95,6 +97,7 @@ class ApplicationRunner:
         self._notifier = notifier
         self._seen_store = seen_store
         self._prefilter = prefilter
+        self._vault = vault
         self._input_fn = input_fn
         self._last_run_stats: RunStats | None = None
         self._playwright_cm: Any = None
@@ -538,6 +541,14 @@ class ApplicationRunner:
                     break
 
                 screenshot_bytes = page.screenshot(full_page=False, type="png")
+                vault_has_creds = False
+                if self._vault is not None:
+                    try:
+                        vault_has_creds = self._vault.has_credential(
+                            getattr(page, "url", "") or opportunity.apply_url
+                        )
+                    except Exception:
+                        vault_has_creds = False
                 plan = self._planner.plan_step(
                     screenshot_bytes=screenshot_bytes,
                     controls=controls,
@@ -546,6 +557,7 @@ class ApplicationRunner:
                     evaluation=evaluation,
                     previous_steps=step_history,
                     filled_fields_count=filled_fields_count,
+                    vault_has_credentials_for_domain=vault_has_creds,
                 )
                 print(f"\n--- Step {step_num}/{self._config.max_steps}: {plan.status_message} ---")
                 for action in plan.actions:

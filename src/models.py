@@ -11,6 +11,7 @@ OpportunityType = Literal["software_engineer", "freelance_gig"]
 OpportunityTypeHint = Literal["software_engineer", "freelance_gig", "unknown"]
 FormActionType = Literal[
     "fill",
+    "fill_credential",
     "select",
     "click",
     "pick_option",

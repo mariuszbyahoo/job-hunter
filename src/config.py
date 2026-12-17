@@ -25,6 +25,8 @@ DEFAULT_OPPORTUNITIES_PATH = Path("data/opportunities.sample.json")
 DEFAULT_CHROME_PROFILE_DIR = Path("pw_chrome_profile")
 DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
 DEFAULT_LOG_DIR = Path("logs")
+DEFAULT_VAULT_KEY_PATH = Path("~/.config/job-hunter/vault.key").expanduser()
+DEFAULT_VAULT_FILE_PATH = Path("~/.config/job-hunter/credentials.enc").expanduser()
 DEFAULT_REMOTIVE_CATEGORY = "software-dev,product,devops-sysadmin,data"
 DEFAULT_DISCOVERY_PROVIDERS: tuple[str, ...] = (
     "remotive",
@@ -68,6 +70,8 @@ class AppConfig:
     tavily_api_key: str = ""
     headless: bool = False
     evaluate_only: bool = False
+    vault_key_path: Path = DEFAULT_VAULT_KEY_PATH
+    vault_file_path: Path = DEFAULT_VAULT_FILE_PATH
 
     def __post_init__(self) -> None:
         if not self.gemini_api_key.strip():
@@ -218,6 +222,14 @@ class AppConfig:
             tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
             headless=False,
             evaluate_only=evaluate_only,
+            vault_key_path=(
+                _parse_optional_path_env("VAULT_KEY_PATH", DEFAULT_VAULT_KEY_PATH)
+                or DEFAULT_VAULT_KEY_PATH
+            ).expanduser(),
+            vault_file_path=(
+                _parse_optional_path_env("VAULT_FILE_PATH", DEFAULT_VAULT_FILE_PATH)
+                or DEFAULT_VAULT_FILE_PATH
+            ).expanduser(),
         )
 
 

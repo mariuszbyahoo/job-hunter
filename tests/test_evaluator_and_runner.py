@@ -854,6 +854,362 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertFalse(store.is_seen(opportunities[3]))  # unreached item left unseen
             self.assertEqual(store.count(), 2)
 
+    def test_runner_launches_real_chrome_with_hardening_and_falls_back_to_chromium(
+        self,
+    ) -> None:
+        opp = _make_opportunity("opp_chrome", "https://example.com/apply", "Senior SWE")
+        passing_eval = OpportunityEvaluation(
+            fit_score=88,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Great fit.",
+        )
+
+        class _SimplePage:
+            url = "https://example.com/apply"
+
+            def goto(self, _url: str, wait_until: str = "domcontentloaded") -> None:
+                del wait_until
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                return "Apply Now"
+
+            def content(self) -> str:
+                return "<html><body>Normal page</body></html>"
+
+        # Case 1: Chrome channel succeeds with anti-automation flags.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            profile_dir = Path(tmp_dir) / "chrome_prof"
+            launch_calls: list[dict[str, object]] = []
+            fake_ctx = SimpleNamespace(
+                pages=[_SimplePage()],
+                closed=False,
+                new_page=lambda: _SimplePage(),
+                close=lambda: setattr(fake_ctx, "closed", True),
+            )
+
+            def _launch_ok(**kwargs):
+                launch_calls.append(dict(kwargs))
+                return fake_ctx
+
+            class _PWCM:
+                def __enter__(self):
+                    return SimpleNamespace(
+                        chromium=SimpleNamespace(launch_persistent_context=_launch_ok)
+                    )
+
+                def __exit__(self, *_a):
+                    return False
+
+            pw_cm = _PWCM()
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=profile_dir,
+                    evaluate_only=False,
+                ),
+                evaluator=_FakeEvaluator({"opp_chrome": passing_eval}),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda _p: ([], {})),  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                input_fn=lambda _prompt: "",
+            )
+            with mock.patch("src.runner.sync_playwright", return_value=pw_cm):
+                runner.run_single(
+                    opportunity=opp,
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+            self.assertEqual(len(launch_calls), 1)
+            self.assertEqual(launch_calls[0].get("channel"), "chrome")
+            self.assertEqual(
+                launch_calls[0].get("args"),
+                ["--disable-blink-features=AutomationControlled"],
+            )
+            self.assertEqual(
+                launch_calls[0].get("ignore_default_args"),
+                ["--enable-automation"],
+            )
+            self.assertEqual(launch_calls[0].get("user_data_dir"), str(profile_dir.resolve()))
+
+        # Case 2: Chrome channel fails -> graceful fallback to default bundled Chromium.
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            profile_dir = Path(tmp_dir) / "fallback_prof"
+            fallback_calls: list[dict[str, object]] = []
+            fake_ctx_2 = SimpleNamespace(
+                pages=[_SimplePage()],
+                closed=False,
+                new_page=lambda: _SimplePage(),
+                close=lambda: setattr(fake_ctx_2, "closed", True),
+            )
+
+            def _launch_with_fallback(**kwargs):
+                fallback_calls.append(dict(kwargs))
+                if kwargs.get("channel") == "chrome":
+                    raise RuntimeError("Chrome binary not found")
+                return fake_ctx_2
+
+            class _PWCM2:
+                def __enter__(self):
+                    return SimpleNamespace(
+                        chromium=SimpleNamespace(launch_persistent_context=_launch_with_fallback)
+                    )
+
+                def __exit__(self, *_a):
+                    return False
+
+            pw_cm_2 = _PWCM2()
+            runner2 = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=profile_dir,
+                    evaluate_only=False,
+                ),
+                evaluator=_FakeEvaluator({"opp_chrome": passing_eval}),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda _p: ([], {})),  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                input_fn=lambda _prompt: "",
+            )
+            with mock.patch("src.runner.sync_playwright", return_value=pw_cm_2):
+                summary = runner2.run_single(
+                    opportunity=opp,
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+            self.assertTrue(summary.browser_launched)
+            self.assertEqual(len(fallback_calls), 2)
+            self.assertEqual(fallback_calls[0].get("channel"), "chrome")
+            self.assertNotIn("channel", fallback_calls[1])
+            self.assertEqual(
+                fallback_calls[1].get("args"),
+                ["--disable-blink-features=AutomationControlled"],
+            )
+            self.assertEqual(
+                fallback_calls[1].get("ignore_default_args"),
+                ["--enable-automation"],
+            )
+
+    def test_detect_bot_challenge_identifies_cloudflare_title_and_content(self) -> None:
+        from src.runner import detect_bot_challenge
+
+        challenge_pages = [
+            SimpleNamespace(title=lambda: "Just a moment...", content=lambda: "<html></html>"),
+            SimpleNamespace(
+                title=lambda: "Attention Required! | Cloudflare",
+                content=lambda: "<html></html>",
+            ),
+            SimpleNamespace(
+                title=lambda: "Apply",
+                content=lambda: '<div class="cf-turnstile"></div>',
+            ),
+            SimpleNamespace(
+                title=lambda: "Loading",
+                content=lambda: "<p>Checking your browser before accessing site</p>",
+            ),
+            SimpleNamespace(
+                title=lambda: "Security Check",
+                content=lambda: "<p>Please verify you are human</p>",
+            ),
+        ]
+        for page in challenge_pages:
+            reason = detect_bot_challenge(page)
+            self.assertIsNotNone(reason)
+            assert reason is not None
+            self.assertIn("cloudflare", reason.lower())
+
+        clean_page = SimpleNamespace(
+            title=lambda: "Senior Backend Engineer — Northstar",
+            content=lambda: "<form><input name='email' /></form>",
+        )
+        self.assertIsNone(detect_bot_challenge(clean_page))
+
+    def test_runner_batch_non_blocking_handoff_keeps_tabs_open_handles_cloudflare_and_waits_once(
+        self,
+    ) -> None:
+        opp_cf = _make_opportunity("opp_cf", "https://cf.example.com/job/1", "Cloudflare Role")
+        opp_form = _make_opportunity("opp_form", "https://ats.example.com/job/2", "ATS Role")
+        eval_map = {
+            "opp_cf": OpportunityEvaluation(
+                fit_score=86,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Good match on CF site.",
+                missing_or_unclear=["Verify start date"],
+                tailored_pitch_points=["Strong .NET/Python background."],
+            ),
+            "opp_form": OpportunityEvaluation(
+                fit_score=91,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Excellent match on ATS site.",
+                missing_or_unclear=["Confirm B2B rate"],
+                tailored_pitch_points=["Built SaaS platforms."],
+            ),
+        }
+
+        class _MultiTabPage:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.url = ""
+                self.closed = False
+
+            def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+                del wait_until
+                self.url = url
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                if "cf.example.com" in self.url:
+                    return "Just a moment..."
+                return "ATS Application Form"
+
+            def content(self) -> str:
+                if "cf.example.com" in self.url:
+                    return '<div class="cf-turnstile">Verify you are human</div>'
+                return "<form><input name='email' /></form>"
+
+            def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                del full_page, type
+                return b"png"
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _SharedContext:
+            def __init__(self) -> None:
+                self.pages: list[_MultiTabPage] = [_MultiTabPage(0)]
+                self.new_page_calls = 0
+                self.closed = False
+
+            def new_page(self) -> _MultiTabPage:
+                self.new_page_calls += 1
+                page = _MultiTabPage(len(self.pages))
+                self.pages.append(page)
+                return page
+
+            def close(self) -> None:
+                self.closed = True
+
+        shared_ctx = _SharedContext()
+        launch_count = {"n": 0}
+
+        def _launch(**_kw):
+            launch_count["n"] += 1
+            return shared_ctx
+
+        class _PWCM3:
+            def __enter__(self):
+                return SimpleNamespace(
+                    chromium=SimpleNamespace(launch_persistent_context=_launch)
+                )
+
+            def __exit__(self, *_a):
+                return False
+
+        pw_cm = _PWCM3()
+
+        notifications: list[tuple[str, str]] = []
+
+        class _RecNotifier:
+            def notify(self, title: str, message: str) -> bool:
+                notifications.append((title, message))
+                return True
+
+        control = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url="https://ats.example.com/job/2",
+            tag="input",
+            role="",
+            control_type="text",
+            name="email",
+            element_id="email",
+            label="Email",
+            placeholder="",
+            required=True,
+            current_value="",
+        )
+        planner_calls: list[str] = []
+
+        def _plan_step(**kw):
+            planner_calls.append(kw["opportunity"].id)
+            return StepPlan(
+                actions=[FormAction(action="stop_for_user", reasoning="Ready for manual review")],
+                status_message="Filled form; ready for user",
+            )
+
+        input_prompts: list[str] = []
+        ctx_closed_during_input: list[bool] = []
+
+        def _record_input(prompt: str) -> str:
+            input_prompts.append(prompt)
+            ctx_closed_during_input.append(shared_ctx.closed)
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=Path(tmp_dir) / "profile",
+                    evaluate_only=False,
+                    target_matches=5,
+                    max_evaluations=10,
+                ),
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=SimpleNamespace(plan_step=_plan_step),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(
+                    collect_controls=lambda p: (
+                        ([], {0: p}) if "cf.example.com" in p.url else ([control], {0: p})
+                    )
+                ),  # type: ignore[arg-type]
+                executor=SimpleNamespace(
+                    execute=lambda **_kw: StepExecutionResult(
+                        should_stop=True,
+                        reason="Ready for manual review",
+                        executed_actions=("fill(f_0)",),
+                    )
+                ),  # type: ignore[arg-type]
+                notifier=_RecNotifier(),
+                input_fn=_record_input,
+            )
+
+            with mock.patch("src.runner.sync_playwright", return_value=pw_cm):
+                summaries = runner.run_all(
+                    [opp_cf, opp_form],
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+        self.assertEqual(len(summaries), 2)
+        # Shared persistent Chrome context launched only once for the whole batch.
+        self.assertEqual(launch_count["n"], 1)
+        # First opportunity used initial tab, second opened a brand-new tab via context.new_page().
+        self.assertEqual(shared_ctx.new_page_calls, 1)
+        self.assertEqual(len(shared_ctx.pages), 2)
+        self.assertEqual(shared_ctx.pages[0].url, "https://cf.example.com/job/1")
+        self.assertEqual(shared_ctx.pages[1].url, "https://ats.example.com/job/2")
+        # Neither tab was closed individually before the final review prompt.
+        self.assertFalse(shared_ctx.pages[0].closed)
+        self.assertFalse(shared_ctx.pages[1].closed)
+        # Cloudflare opportunity was detected without invoking Gemini planner.
+        self.assertIn("cloudflare", summaries[0].stop_reason.lower())
+        self.assertEqual(planner_calls, ["opp_form"])
+        # Both opportunities triggered macOS notifications.
+        self.assertEqual(len(notifications), 2)
+        # Non-blocking handoff waited on input() EXACTLY ONCE at the very end of run_all().
+        self.assertEqual(len(input_prompts), 1)
+        self.assertIn("Press Enter to close Chrome after reviewing open tabs", input_prompts[0])
+        # Context was still open during the single final input() prompt, and closed afterward.
+        self.assertEqual(ctx_closed_during_input, [False])
+        self.assertTrue(shared_ctx.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

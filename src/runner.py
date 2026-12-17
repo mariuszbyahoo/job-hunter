@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from playwright.sync_api import sync_playwright
 
@@ -22,6 +24,22 @@ from src.prefilter import OpportunityPreFilter
 from src.schemas import FormAction, OpportunityEvaluation
 
 logger = logging.getLogger(__name__)
+
+CHROME_LAUNCH_ARGS: tuple[str, ...] = ("--disable-blink-features=AutomationControlled",)
+CHROME_IGNORE_DEFAULT_ARGS: tuple[str, ...] = ("--enable-automation",)
+_CLOUDFLARE_TITLE_MARKERS: tuple[str, ...] = (
+    "just a moment",
+    "attention required",
+    "cloudflare",
+    "verify you are human",
+)
+_CLOUDFLARE_CONTENT_MARKERS: tuple[str, ...] = (
+    "cf-turnstile",
+    "checking your browser",
+    "verify you are human",
+    "cf-browser-verification",
+    "challenges.cloudflare.com",
+)
 
 
 @dataclass(frozen=True)
@@ -76,6 +94,9 @@ class ApplicationRunner:
         self._prefilter = prefilter
         self._input_fn = input_fn
         self._last_run_stats: RunStats | None = None
+        self._playwright_cm: Any = None
+        self._browser_context: Any = None
+        self._open_handoff_tabs: int = 0
 
     @property
     def last_run_stats(self) -> RunStats | None:
@@ -116,194 +137,199 @@ class ApplicationRunner:
         current_batch: list[Opportunity] = list(opportunities)
         round_num = 1
 
-        while True:
-            rounds_run = round_num
-            batch_total = len(current_batch)
-            batch_consumed = 0
-            stopped_early = False
+        try:
+            while True:
+                rounds_run = round_num
+                batch_total = len(current_batch)
+                batch_consumed = 0
+                stopped_early = False
 
-            for idx, opportunity in enumerate(current_batch, start=1):
-                if qualified >= target_matches:
-                    stop_reason = (
-                        f"Reached target of {target_matches} qualified opportunities "
-                        "(should_apply=True)."
-                    )
-                    stopped_early = True
-                    break
-                if attempts >= max_evaluations:
-                    stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
-                    stopped_early = True
-                    break
-
-                batch_consumed += 1
-                norm_url = normalize_opportunity_url(opportunity.apply_url)
-
-                # 1. In-run normalized URL guard (works even with --ignore-seen or no DB).
-                if norm_url and norm_url in seen_urls_in_run:
-                    duplicates += 1
-                    logger.info(
-                        "Skipping duplicate URL in current run '%s' (%s).",
-                        opportunity.title,
-                        norm_url,
-                    )
-                    print(
-                        f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
-                        "(reason=duplicate normalized URL in current run)"
-                    )
-                    continue
-
-                # 2. Early normalized URL / ID check against persistent DB before any processing.
-                if (
-                    self._seen_store is not None
-                    and not self._config.ignore_seen
-                    and self._seen_store.is_seen(opportunity)
-                ):
-                    duplicates += 1
-                    logger.info(
-                        "Skipping already-seen URL/ID '%s' (%s).",
-                        opportunity.title,
-                        opportunity.apply_url,
-                    )
-                    print(
-                        f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
-                        "(reason=already seen URL/ID in database)"
-                    )
-                    continue
-
-                # 3. Near-duplicate ("twin") check against DB fingerprints and earlier items in batch.
-                dup_match = twin_detector.find_duplicate(opportunity)
-                if dup_match.is_duplicate:
-                    duplicates += 1
-                    logger.info(
-                        "Skipping near-duplicate '%s' (%s): %s",
-                        opportunity.title,
-                        opportunity.organization,
-                        dup_match.reason,
-                    )
-                    print(
-                        f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
-                        f"(reason={dup_match.reason})"
-                    )
-                    if self._seen_store is not None:
-                        self._seen_store.mark_seen(
-                            opportunity,
-                            fit_score=None,
-                            decision="duplicate",
+                for idx, opportunity in enumerate(current_batch, start=1):
+                    if qualified >= target_matches:
+                        stop_reason = (
+                            f"Reached target of {target_matches} qualified opportunities "
+                            "(should_apply=True)."
                         )
-                    continue
+                        stopped_early = True
+                        break
+                    if attempts >= max_evaluations:
+                        stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+                        stopped_early = True
+                        break
 
-                if norm_url:
-                    seen_urls_in_run.add(norm_url)
-                twin_detector.remember(opportunity)
+                    batch_consumed += 1
+                    norm_url = normalize_opportunity_url(opportunity.apply_url)
 
-                # 4. Deterministic local pre-filter (languages, locations, non-coding roles).
-                if self._prefilter is not None:
-                    decision = self._prefilter.evaluate(opportunity)
-                    if not decision.allowed:
-                        prefiltered += 1
+                    # 1. In-run normalized URL guard (works even with --ignore-seen or no DB).
+                    if norm_url and norm_url in seen_urls_in_run:
+                        duplicates += 1
                         logger.info(
-                            "Pre-filtered '%s' (%s): %s",
+                            "Skipping duplicate URL in current run '%s' (%s).",
                             opportunity.title,
-                            opportunity.id,
-                            decision.reason,
+                            norm_url,
                         )
                         print(
-                            f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
-                            f"(reason={decision.reason})"
+                            f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                            "(reason=duplicate normalized URL in current run)"
+                        )
+                        continue
+
+                    # 2. Early normalized URL / ID check against persistent DB before any processing.
+                    if (
+                        self._seen_store is not None
+                        and not self._config.ignore_seen
+                        and self._seen_store.is_seen(opportunity)
+                    ):
+                        duplicates += 1
+                        logger.info(
+                            "Skipping already-seen URL/ID '%s' (%s).",
+                            opportunity.title,
+                            opportunity.apply_url,
+                        )
+                        print(
+                            f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                            "(reason=already seen URL/ID in database)"
+                        )
+                        continue
+
+                    # 3. Near-duplicate ("twin") check against DB fingerprints and earlier items in batch.
+                    dup_match = twin_detector.find_duplicate(opportunity)
+                    if dup_match.is_duplicate:
+                        duplicates += 1
+                        logger.info(
+                            "Skipping near-duplicate '%s' (%s): %s",
+                            opportunity.title,
+                            opportunity.organization,
+                            dup_match.reason,
+                        )
+                        print(
+                            f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                            f"(reason={dup_match.reason})"
                         )
                         if self._seen_store is not None:
                             self._seen_store.mark_seen(
                                 opportunity,
                                 fit_score=None,
-                                decision="prefiltered",
+                                decision="duplicate",
                             )
                         continue
 
-                print(f"\n{'=' * 72}")
-                print(
-                    f"[Round {round_num} | {idx}/{batch_total}] "
-                    f"{opportunity.title} — {opportunity.organization} "
-                    f"(qualified {qualified}/{target_matches})"
-                )
-                print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
-                print(f"{'=' * 72}")
+                    if norm_url:
+                        seen_urls_in_run.add(norm_url)
+                    twin_detector.remember(opportunity)
 
-                attempts += 1
-                try:
-                    summary = self.run_single(
-                        opportunity=opportunity,
-                        candidate_context=candidate_context,
-                    )
-                    summaries.append(summary)
-                    if passes_application_gate(summary.evaluation, self._config.min_score):
-                        qualified += 1
-                    else:
-                        rejected += 1
-                except EvaluationError as exc:
-                    # Do not mark failed evaluations as seen so transient errors can be retried later.
-                    failed += 1
-                    logger.error(
-                        "Evaluation failed for '%s' (%s); skipping without marking as seen: %s",
-                        opportunity.title,
-                        opportunity.id,
-                        exc,
-                    )
+                    # 4. Deterministic local pre-filter (languages, locations, non-coding roles, compensation).
+                    if self._prefilter is not None:
+                        decision = self._prefilter.evaluate(opportunity)
+                        if not decision.allowed:
+                            prefiltered += 1
+                            logger.info(
+                                "Pre-filtered '%s' (%s): %s",
+                                opportunity.title,
+                                opportunity.id,
+                                decision.reason,
+                            )
+                            print(
+                                f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
+                                f"(reason={decision.reason})"
+                            )
+                            if self._seen_store is not None:
+                                self._seen_store.mark_seen(
+                                    opportunity,
+                                    fit_score=None,
+                                    decision="prefiltered",
+                                )
+                            continue
+
+                    print(f"\n{'=' * 72}")
                     print(
-                        f"\n[ERROR] Evaluation failed for '{opportunity.title}' "
-                        f"(left unseen for future retry): {exc}"
+                        f"[Round {round_num} | {idx}/{batch_total}] "
+                        f"{opportunity.title} — {opportunity.organization} "
+                        f"(qualified {qualified}/{target_matches})"
                     )
+                    print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
+                    print(f"{'=' * 72}")
 
-                if qualified >= target_matches:
-                    stop_reason = (
-                        f"Reached target of {target_matches} qualified opportunities "
-                        "(should_apply=True)."
-                    )
-                    stopped_early = True
+                    attempts += 1
+                    try:
+                        summary = self.run_single(
+                            opportunity=opportunity,
+                            candidate_context=candidate_context,
+                            keep_browser_open=True,
+                        )
+                        summaries.append(summary)
+                        if passes_application_gate(summary.evaluation, self._config.min_score):
+                            qualified += 1
+                        else:
+                            rejected += 1
+                    except EvaluationError as exc:
+                        # Do not mark failed evaluations as seen so transient errors can be retried later.
+                        failed += 1
+                        logger.error(
+                            "Evaluation failed for '%s' (%s); skipping without marking as seen: %s",
+                            opportunity.title,
+                            opportunity.id,
+                            exc,
+                        )
+                        print(
+                            f"\n[ERROR] Evaluation failed for '{opportunity.title}' "
+                            f"(left unseen for future retry): {exc}"
+                        )
+
+                    if qualified >= target_matches:
+                        stop_reason = (
+                            f"Reached target of {target_matches} qualified opportunities "
+                            "(should_apply=True)."
+                        )
+                        stopped_early = True
+                        break
+                    if attempts >= max_evaluations and (idx < batch_total or next_round_provider is not None):
+                        stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+                        stopped_early = True
+                        break
+
+                unprocessed = max(0, batch_total - batch_consumed)
+                if stopped_early or next_round_provider is None:
                     break
-                if attempts >= max_evaluations and (idx < batch_total or next_round_provider is not None):
-                    stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
-                    stopped_early = True
+
+                if round_num >= max_rounds:
+                    stop_reason = f"Reached safety cap of {max_rounds} discovery rounds."
                     break
 
-            unprocessed = max(0, batch_total - batch_consumed)
-            if stopped_early or next_round_provider is None:
-                break
+                round_num += 1
+                print(
+                    f"\n--- Expanding search queries for discovery round {round_num}/{max_rounds} "
+                    f"(qualified {qualified}/{target_matches}) ---"
+                )
+                next_batch = list(next_round_provider(round_num))
+                if not next_batch:
+                    stop_reason = "No additional unseen opportunities found after query expansion."
+                    break
+                current_batch = next_batch
 
-            if round_num >= max_rounds:
-                stop_reason = f"Reached safety cap of {max_rounds} discovery rounds."
-                break
-
-            round_num += 1
-            print(
-                f"\n--- Expanding search queries for discovery round {round_num}/{max_rounds} "
-                f"(qualified {qualified}/{target_matches}) ---"
+            stats = RunStats(
+                evaluated=qualified + rejected,
+                qualified=qualified,
+                rejected=rejected,
+                failed=failed,
+                unprocessed=unprocessed,
+                stop_reason=stop_reason,
+                prefiltered=prefiltered,
+                duplicates=duplicates,
+                rounds_run=rounds_run,
             )
-            next_batch = list(next_round_provider(round_num))
-            if not next_batch:
-                stop_reason = "No additional unseen opportunities found after query expansion."
-                break
-            current_batch = next_batch
-
-        stats = RunStats(
-            evaluated=qualified + rejected,
-            qualified=qualified,
-            rejected=rejected,
-            failed=failed,
-            unprocessed=unprocessed,
-            stop_reason=stop_reason,
-            prefiltered=prefiltered,
-            duplicates=duplicates,
-            rounds_run=rounds_run,
-        )
-        self._last_run_stats = stats
-        _print_run_summary(stats)
-        return summaries
+            self._last_run_stats = stats
+            _print_run_summary(stats)
+            return summaries
+        finally:
+            self._wait_and_close_handoff_tabs()
 
     def run_single(
         self,
         *,
         opportunity: Opportunity,
         candidate_context: CandidateContext,
+        keep_browser_open: bool = False,
     ) -> OpportunityRunSummary:
         """Evaluate one opportunity and launch the browser form assistant if it passes the gate."""
         evaluation = self._evaluator.evaluate(
@@ -359,6 +385,7 @@ class ApplicationRunner:
             opportunity=opportunity,
             evaluation=evaluation,
             candidate_context=candidate_context,
+            keep_browser_open=keep_browser_open,
         )
         return OpportunityRunSummary(
             opportunity=opportunity,
@@ -368,114 +395,183 @@ class ApplicationRunner:
             executed_actions=tuple(executed_actions),
         )
 
+    def _ensure_browser_context(self) -> Any:
+        """Lazily launch or reuse the shared persistent Chrome context."""
+        if self._browser_context is None:
+            self._config.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
+            cm = sync_playwright()
+            playwright = cm.__enter__()
+            try:
+                context = _launch_persistent_browser(
+                    playwright,
+                    profile_dir=self._config.chrome_profile_dir,
+                    headless=self._config.headless,
+                )
+            except Exception:
+                cm.__exit__(None, None, None)
+                raise
+            self._playwright_cm = cm
+            self._browser_context = context
+            self._open_handoff_tabs = 0
+        return self._browser_context
+
+    def _acquire_session_page(self, context: Any) -> Any:
+        """Reuse the initial tab for the first opportunity; open a new tab for each subsequent one."""
+        if self._open_handoff_tabs == 0 and context.pages:
+            return context.pages[0]
+        return context.new_page()
+
+    def _close_shared_browser_context(self) -> None:
+        """Close the shared persistent browser context and tear down Playwright cleanly."""
+        context = self._browser_context
+        cm = self._playwright_cm
+        self._browser_context = None
+        self._playwright_cm = None
+        self._open_handoff_tabs = 0
+        try:
+            if context is not None:
+                context.close()
+        finally:
+            if cm is not None:
+                cm.__exit__(None, None, None)
+
+    def _wait_and_close_handoff_tabs(self) -> None:
+        """Wait once on user Enter if handoff/challenged tabs were left open, then close Chrome."""
+        if self._browser_context is None:
+            return
+        try:
+            if self._open_handoff_tabs > 0:
+                try:
+                    self._input_fn(
+                        "Press Enter to close Chrome after reviewing open tabs..."
+                    )
+                except EOFError:
+                    logger.info("stdin closed; proceeding to close Chrome.")
+        finally:
+            self._close_shared_browser_context()
+
     def _run_browser_session(
         self,
         *,
         opportunity: Opportunity,
         evaluation: OpportunityEvaluation,
         candidate_context: CandidateContext,
+        keep_browser_open: bool = False,
     ) -> tuple[str, list[str]]:
-        self._config.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
         all_executed_actions: list[str] = []
         step_history: list[str] = []
         filled_fields_count = 0
         last_action_signature: tuple[tuple[str | None, str, str | None], ...] | None = None
         stop_reason = f"Reached max_steps ({self._config.max_steps}); ready for manual review."
+        is_challenge = False
 
-        with sync_playwright() as playwright:
-            context = playwright.chromium.launch_persistent_context(
-                user_data_dir=str(self._config.chrome_profile_dir.resolve()),
-                headless=self._config.headless,
-            )
-            try:
-                page = context.pages[0] if context.pages else context.new_page()
-                print(f"\nOpening application URL in Chromium: {opportunity.apply_url}")
-                page.goto(opportunity.apply_url, wait_until="domcontentloaded")
-                page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
+        context = self._ensure_browser_context()
+        try:
+            page = self._acquire_session_page(context)
+            print(f"\nOpening application URL in Chrome: {opportunity.apply_url}")
+            page.goto(opportunity.apply_url, wait_until="domcontentloaded")
+            page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
 
-                for step_num in range(1, self._config.max_steps + 1):
-                    controls, frame_map = self._inspector.collect_controls(page)
-                    if not controls:
-                        stop_reason = (
-                            "No interactive form controls detected on page or accessible iframes "
-                            "(login wall, CAPTCHA, or manual Apply click may be needed)."
-                        )
-                        print(f"\n--- Step {step_num}: {stop_reason} ---")
-                        break
-
-                    screenshot_bytes = page.screenshot(full_page=False, type="png")
-                    plan = self._planner.plan_step(
-                        screenshot_bytes=screenshot_bytes,
-                        controls=controls,
-                        candidate_context=candidate_context,
-                        opportunity=opportunity,
-                        evaluation=evaluation,
-                        previous_steps=step_history,
-                        filled_fields_count=filled_fields_count,
+            for step_num in range(1, self._config.max_steps + 1):
+                challenge_reason = detect_bot_challenge(page)
+                if challenge_reason is not None:
+                    stop_reason = challenge_reason
+                    is_challenge = True
+                    logger.warning(
+                        "Cloudflare/bot challenge detected for '%s' (%s): %s",
+                        opportunity.title,
+                        opportunity.apply_url,
+                        challenge_reason,
                     )
-                    print(f"\n--- Step {step_num}/{self._config.max_steps}: {plan.status_message} ---")
-                    for action in plan.actions:
-                        print(
-                            f"  [{action.action}] field={action.field_id} "
-                            f"value={action.value!r} -> {action.reasoning}"
-                        )
+                    print(f"\n--- Step {step_num}: {stop_reason} ---")
+                    break
 
-                    signature = _action_signature(plan.actions)
-                    if signature and signature == last_action_signature:
-                        stop_reason = (
-                            "Planner proposed the exact same actions twice in a row; "
-                            "stopping to avoid a loop."
-                        )
-                        logger.info(stop_reason)
-                        break
-                    last_action_signature = signature
-
-                    pages_before = list(context.pages)
-                    url_before_step = getattr(page, "url", "")
-                    result = self._executor.execute(
-                        page=page,
-                        frame_map=frame_map,
-                        controls=controls,
-                        actions=plan.actions,
-                        cv_pdf_path=candidate_context.cv_pdf_path,
-                        status_message=plan.status_message,
-                        filled_fields_count=filled_fields_count,
+                controls, frame_map = self._inspector.collect_controls(page)
+                if not controls:
+                    stop_reason = (
+                        "No interactive form controls detected on page or accessible iframes "
+                        "(login wall, CAPTCHA, or manual Apply click may be needed)."
                     )
-                    filled_fields_count += result.filled_fields_delta
-                    all_executed_actions.extend(result.executed_actions)
-                    if result.executed_actions:
-                        step_history.append(
-                            f"Step {step_num}: {', '.join(result.executed_actions)}"
-                        )
+                    print(f"\n--- Step {step_num}: {stop_reason} ---")
+                    break
 
-                    switched_page = _resolve_active_page(
-                        current_page=page,
-                        executor_active_page=getattr(self._executor, "active_page", None),
-                        context_pages=context.pages,
-                        previous_pages=pages_before,
-                    )
-                    if switched_page is not page:
-                        page = switched_page
-                        last_action_signature = None
-                        new_url = getattr(page, "url", "new tab")
-                        logger.info("Switched active browser tab to %s", new_url)
-                        print(f"  -> Switched active tab to: {new_url}")
-                    elif getattr(page, "url", "") != url_before_step:
-                        last_action_signature = None
-
-                    if result.should_stop:
-                        stop_reason = result.reason
-                        break
-
-                self._handoff_to_user(
+                screenshot_bytes = page.screenshot(full_page=False, type="png")
+                plan = self._planner.plan_step(
+                    screenshot_bytes=screenshot_bytes,
+                    controls=controls,
+                    candidate_context=candidate_context,
                     opportunity=opportunity,
                     evaluation=evaluation,
-                    candidate_context=candidate_context,
-                    stop_reason=stop_reason,
-                    executed_actions=all_executed_actions,
+                    previous_steps=step_history,
+                    filled_fields_count=filled_fields_count,
                 )
-            finally:
-                context.close()
+                print(f"\n--- Step {step_num}/{self._config.max_steps}: {plan.status_message} ---")
+                for action in plan.actions:
+                    print(
+                        f"  [{action.action}] field={action.field_id} "
+                        f"value={action.value!r} -> {action.reasoning}"
+                    )
+
+                signature = _action_signature(plan.actions)
+                if signature and signature == last_action_signature:
+                    stop_reason = (
+                        "Planner proposed the exact same actions twice in a row; "
+                        "stopping to avoid a loop."
+                    )
+                    logger.info(stop_reason)
+                    break
+                last_action_signature = signature
+
+                pages_before = list(context.pages)
+                url_before_step = getattr(page, "url", "")
+                result = self._executor.execute(
+                    page=page,
+                    frame_map=frame_map,
+                    controls=controls,
+                    actions=plan.actions,
+                    cv_pdf_path=candidate_context.cv_pdf_path,
+                    status_message=plan.status_message,
+                    filled_fields_count=filled_fields_count,
+                )
+                filled_fields_count += result.filled_fields_delta
+                all_executed_actions.extend(result.executed_actions)
+                if result.executed_actions:
+                    step_history.append(
+                        f"Step {step_num}: {', '.join(result.executed_actions)}"
+                    )
+
+                switched_page = _resolve_active_page(
+                    current_page=page,
+                    executor_active_page=getattr(self._executor, "active_page", None),
+                    context_pages=context.pages,
+                    previous_pages=pages_before,
+                )
+                if switched_page is not page:
+                    page = switched_page
+                    last_action_signature = None
+                    new_url = getattr(page, "url", "new tab")
+                    logger.info("Switched active browser tab to %s", new_url)
+                    print(f"  -> Switched active tab to: {new_url}")
+                elif getattr(page, "url", "") != url_before_step:
+                    last_action_signature = None
+
+                if result.should_stop:
+                    stop_reason = result.reason
+                    break
+
+            self._open_handoff_tabs += 1
+            self._handoff_to_user(
+                opportunity=opportunity,
+                evaluation=evaluation,
+                candidate_context=candidate_context,
+                stop_reason=stop_reason,
+                executed_actions=all_executed_actions,
+                is_challenge=is_challenge,
+                wait_for_user=not keep_browser_open,
+            )
+        finally:
+            if not keep_browser_open:
+                self._close_shared_browser_context()
 
         return stop_reason, all_executed_actions
 
@@ -487,12 +583,21 @@ class ApplicationRunner:
         candidate_context: CandidateContext,
         stop_reason: str,
         executed_actions: Sequence[str],
+        is_challenge: bool = False,
+        wait_for_user: bool = True,
     ) -> None:
-        notification_title = f"Job Hunter Ready ({evaluation.fit_score}/100)"
-        notification_body = (
-            f"{opportunity.title} at {opportunity.organization}. "
-            "Review filled fields & resume, then submit manually."
-        )
+        if is_challenge:
+            notification_title = f"Job Hunter: Cloudflare Check ({evaluation.fit_score}/100)"
+            notification_body = (
+                f"{opportunity.title} at {opportunity.organization} requires manual verification. "
+                "Tab left open in Chrome."
+            )
+        else:
+            notification_title = f"Job Hunter Ready ({evaluation.fit_score}/100)"
+            notification_body = (
+                f"{opportunity.title} at {opportunity.organization}. "
+                "Review filled fields & resume, then submit manually."
+            )
         self._notifier.notify(notification_title, notification_body)
 
         pdf_label = (
@@ -500,9 +605,15 @@ class ApplicationRunner:
             if candidate_context.cv_pdf_path is not None
             else "none configured"
         )
+        header = (
+            "[MANUAL VERIFICATION REQUIRED — CLOUDFLARE / BOT CHALLENGE]"
+            if is_challenge
+            else "[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]"
+        )
         print(f"\n{'-' * 72}")
-        print("[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]")
+        print(header)
         print(f"Opportunity : {opportunity.title} ({opportunity.organization})")
+        print(f"URL         : {opportunity.apply_url}")
         print(f"Type / Score: {evaluation.opportunity_type} | {evaluation.fit_score}/100")
         print(f"Resume PDF  : {pdf_label}")
         print(f"Stop Reason : {stop_reason}")
@@ -518,6 +629,10 @@ class ApplicationRunner:
                 print(f"  - {point}")
         print(f"{'-' * 72}")
 
+        if not wait_for_user:
+            print("[TAB LEFT OPEN] Continuing with next opportunity in a new Chrome tab...")
+            return
+
         try:
             self._input_fn(
                 "Review the form (including any iframes, dropdowns, and attached resume PDF), "
@@ -525,6 +640,64 @@ class ApplicationRunner:
             )
         except EOFError:
             logger.info("stdin closed; proceeding to close browser.")
+
+
+def detect_bot_challenge(page: object) -> str | None:
+    """Detect Cloudflare or interactive bot-verification pages so the tab is handed to the user."""
+    title_fn = getattr(page, "title", None)
+    if callable(title_fn):
+        try:
+            title_lower = str(title_fn() or "").lower()
+        except Exception:
+            title_lower = ""
+        for marker in _CLOUDFLARE_TITLE_MARKERS:
+            if marker in title_lower:
+                return (
+                    f"Cloudflare / bot challenge detected (page title matched {marker!r}); "
+                    "leaving tab open for manual verification."
+                )
+
+    content_fn = getattr(page, "content", None)
+    if callable(content_fn):
+        try:
+            content_lower = str(content_fn() or "").lower()
+        except Exception:
+            content_lower = ""
+        for marker in _CLOUDFLARE_CONTENT_MARKERS:
+            if marker in content_lower:
+                return (
+                    f"Cloudflare / bot challenge detected (page content matched {marker!r}); "
+                    "leaving tab open for manual verification."
+                )
+
+    return None
+
+
+def _launch_persistent_browser(
+    playwright: Any,
+    *,
+    profile_dir: Path,
+    headless: bool,
+) -> Any:
+    """Launch real Google Chrome with anti-automation flags, falling back to bundled Chromium."""
+    base_kwargs: dict[str, Any] = {
+        "user_data_dir": str(profile_dir.resolve()),
+        "headless": headless,
+        "args": list(CHROME_LAUNCH_ARGS),
+        "ignore_default_args": list(CHROME_IGNORE_DEFAULT_ARGS),
+    }
+    try:
+        return playwright.chromium.launch_persistent_context(
+            channel="chrome",
+            **base_kwargs,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Failed to launch persistent Google Chrome (channel='chrome'): %s. "
+            "Falling back to bundled Chromium.",
+            exc,
+        )
+        return playwright.chromium.launch_persistent_context(**base_kwargs)
 
 
 def _resolve_active_page(

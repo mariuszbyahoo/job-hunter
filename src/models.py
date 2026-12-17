@@ -110,6 +110,7 @@ class CandidateProfile:
     target_role_families: tuple[str, ...] = ()
     role_priorities: tuple[str, ...] = ()
     allow_non_coding_it_roles: bool = True
+    min_monthly_compensation: dict[str, int] = field(default_factory=dict)
     freelance: FreelancePreferences = field(default_factory=FreelancePreferences)
     discovery: DiscoveryPreferences = field(default_factory=DiscoveryPreferences)
     extra_answers: dict[str, str] = field(default_factory=dict)
@@ -174,6 +175,15 @@ class CandidateProfile:
             max_results=int(raw_max_results) if raw_max_results is not None else None,
         )
 
+        min_comp_raw = raw.get("min_monthly_compensation") or {}
+        if not isinstance(min_comp_raw, dict):
+            raise ValueError("'min_monthly_compensation' field in candidate profile must be an object.")
+        min_monthly_compensation = {
+            str(cur).strip().upper(): int(val)
+            for cur, val in min_comp_raw.items()
+            if str(cur).strip() and int(val) > 0
+        }
+
         profile = cls(
             full_name=str(raw.get("full_name", "")).strip(),
             email=str(raw.get("email", "")).strip(),
@@ -199,6 +209,7 @@ class CandidateProfile:
                 if str(x).strip()
             ),
             allow_non_coding_it_roles=bool(raw.get("allow_non_coding_it_roles", True)),
+            min_monthly_compensation=min_monthly_compensation,
             freelance=freelance,
             discovery=discovery,
             extra_answers={str(k): str(v) for k, v in extra_raw.items()},
@@ -235,6 +246,7 @@ class CandidateProfile:
             self.work_modes,
             self.target_role_families,
             self.role_priorities,
+            self.min_monthly_compensation,
             self.freelance.engagement_types,
             self.freelance.preferred_stack,
             self.freelance.services_offered,

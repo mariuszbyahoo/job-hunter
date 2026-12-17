@@ -23,6 +23,9 @@ class TestModelsAndNotifier(unittest.TestCase):
         self.assertTrue(profile.allow_non_coding_it_roles)
         self.assertGreater(len(profile.target_role_families), 0)
         self.assertGreater(len(profile.role_priorities), 0)
+        self.assertEqual(profile.min_monthly_compensation.get("USD"), 5000)
+        self.assertEqual(profile.min_monthly_compensation.get("EUR"), 5000)
+        self.assertEqual(profile.min_monthly_compensation.get("PLN"), 20000)
 
     def test_control_metadata_serialization(self) -> None:
         meta = ControlMetadata.from_dom_dict(

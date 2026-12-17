@@ -15,6 +15,15 @@ from src.models import CandidateContext, Opportunity
 
 DEFAULT_ALLOWED_LANGUAGES: frozenset[str] = frozenset({"english", "polish"})
 DEFAULT_ALLOWED_ONSITE_LOCATIONS: tuple[str, ...] = ("krakow", "poland", "polska")
+DEFAULT_MIN_MONTHLY_COMPENSATION: tuple[tuple[str, int], ...] = (
+    ("USD", 5000),
+    ("EUR", 5000),
+    ("PLN", 20000),
+)
+HOURS_PER_MONTH = 160.0
+DAYS_PER_MONTH = 20.0
+WEEKS_PER_MONTH = 4.33
+MONTHS_PER_YEAR = 12.0
 
 _KNOWN_LANGUAGE_NAMES: tuple[str, ...] = (
     "english",
@@ -146,16 +155,57 @@ _NON_CODING_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Marketing / Content / Design / Legal / Accounting", re.compile(r"\b(?:marketing\s+manager|content\s+writer|copywriter|graphic\s+designer|product\s+designer|ux\s+designer|legal\s+counsel|paralegal|accountant|accounting\s+manager)\b")),
 )
 
+_NUM_TOKEN = r"(?:\d{1,3}(?:[,\s]\d{3})+|\d+(?:\.\d+)?)(?:\s*[kK])?"
+_PERIOD_TOKEN = (
+    r"(?:(?:/|\s+per\s+|\s+a\s+)(?:hr|hrs|hour|hours|h|day|days|d|week|weeks|wk|month|months|mo|mth|year|years|yr|y|mies|miesiac|msc|godz|rok)"
+    r"|\b(?:hourly|daily|weekly|monthly|annually|annual|p\.a\.|per\s+annum|miesiecznie|rocznie)\b)"
+)
+_COMPENSATION_PREFIX_RE = re.compile(
+    rf"(?P<sym>[$€])\s*(?P<lo>{_NUM_TOKEN})"
+    rf"(?:\s*(?:[-–—]|to)\s*(?:[$€]\s*)?(?P<hi>{_NUM_TOKEN}))?"
+    rf"(?:\s*(?P<code>USD|EUR|PLN))?"
+    rf"(?:\s*(?:net|gross|netto|brutto|b2b))*"
+    rf"(?:\s*(?P<period>{_PERIOD_TOKEN}))?",
+    flags=re.IGNORECASE,
+)
+_COMPENSATION_SUFFIX_RE = re.compile(
+    rf"(?<!\w)(?P<lo>{_NUM_TOKEN})"
+    rf"(?:\s*(?:[-–—]|to)\s*(?P<hi>{_NUM_TOKEN}))?"
+    rf"\s*(?P<code>USD|EUR|PLN|zł|zl|€|\$)"
+    rf"(?:\s*(?:net|gross|netto|brutto|b2b))*"
+    rf"(?:\s*(?P<period>{_PERIOD_TOKEN}))?",
+    flags=re.IGNORECASE,
+)
+_NON_SALARY_PERK_CONTEXT_RE = re.compile(
+    r"\b(?:stipend|allowance|learning|training|education|equipment|home\s+office|"
+    r"referral|sign-?on|signing|relocation|reimbursement|raised|funding|revenue|"
+    r"arr|valuation|series\s+[a-e]|grant|credit|perk|wellness|gym|conference)\b",
+    flags=re.IGNORECASE,
+)
+_FIXED_PROJECT_CONTEXT_RE = re.compile(
+    r"\b(?:fixed[- ]price|fixed[- ]scope|project\s+budget|flat\s+fee|milestone|total\s+budget)\b",
+    flags=re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class PreFilterConfig:
-    """Candidate-derived location, language, and role pre-filter rules."""
+    """Candidate-derived location, language, compensation, and role pre-filter rules."""
 
     allowed_languages: frozenset[str] = DEFAULT_ALLOWED_LANGUAGES
     allowed_onsite_locations: tuple[str, ...] = DEFAULT_ALLOWED_ONSITE_LOCATIONS
     allow_remote_eu: bool = True
     allow_us_only: bool = False
     allow_non_coding_it_roles: bool = True
+    min_monthly_compensation: tuple[tuple[str, int], ...] = DEFAULT_MIN_MONTHLY_COMPENSATION
+
+    def get_min_monthly(self, currency: str) -> int | None:
+        """Return configured minimum monthly amount for ``currency`` (e.g. USD/EUR/PLN)."""
+        target = currency.upper()
+        for cur, amount in self.min_monthly_compensation:
+            if cur.upper() == target:
+                return amount
+        return None
 
     @classmethod
     def from_candidate_context(cls, candidate_context: CandidateContext) -> PreFilterConfig:
@@ -178,12 +228,18 @@ class PreFilterConfig:
         modes_norm = normalize_text(" ".join(profile.work_modes) + " " + profile.location)
         allow_remote_eu = "remote" in modes_norm or not profile.work_modes
 
+        merged_min_comp = dict(DEFAULT_MIN_MONTHLY_COMPENSATION)
+        for cur, amount in profile.min_monthly_compensation.items():
+            if amount > 0:
+                merged_min_comp[cur.upper()] = int(amount)
+
         return cls(
             allowed_languages=languages or DEFAULT_ALLOWED_LANGUAGES,
             allowed_onsite_locations=onsite_locations or DEFAULT_ALLOWED_ONSITE_LOCATIONS,
             allow_remote_eu=allow_remote_eu,
             allow_us_only=allow_us_only,
             allow_non_coding_it_roles=profile.allow_non_coding_it_roles,
+            min_monthly_compensation=tuple(merged_min_comp.items()),
         )
 
 
@@ -208,6 +264,7 @@ class OpportunityPreFilter:
             self._check_non_coding_role,
             self._check_language_requirement,
             self._check_location_requirement,
+            self._check_compensation_requirement,
         ):
             decision = checker(opportunity)
             if not decision.allowed:
@@ -312,6 +369,184 @@ class OpportunityPreFilter:
                 )
 
         return PreFilterDecision(allowed=True)
+
+    def _check_compensation_requirement(self, opportunity: Opportunity) -> PreFilterDecision:
+        """Reject listings whose maximum stated monthly equivalent is below configured minimums.
+
+        Missing compensation is always allowed. Scoped fixed-price freelance project budgets
+        without an explicit hourly/daily/monthly/annual rate are also allowed.
+        """
+        is_freelance = opportunity.opportunity_type_hint == "freelance_gig"
+        estimates: list[tuple[str, float]] = []
+
+        if opportunity.compensation.strip():
+            estimates.extend(
+                extract_monthly_compensation_estimates(
+                    opportunity.compensation,
+                    is_dedicated_field=True,
+                    is_freelance_gig=is_freelance,
+                )
+            )
+        if opportunity.opportunity_description.strip():
+            estimates.extend(
+                extract_monthly_compensation_estimates(
+                    opportunity.opportunity_description,
+                    is_dedicated_field=False,
+                    is_freelance_gig=is_freelance,
+                )
+            )
+
+        if not estimates:
+            return PreFilterDecision(allowed=True)
+
+        # Keep the highest stated monthly equivalent per currency (upper bound of ranges).
+        max_by_currency: dict[str, float] = {}
+        for currency, monthly_amount in estimates:
+            prev = max_by_currency.get(currency)
+            if prev is None or monthly_amount > prev:
+                max_by_currency[currency] = monthly_amount
+
+        below_reasons: list[str] = []
+        for currency, max_monthly in max_by_currency.items():
+            threshold = self._config.get_min_monthly(currency)
+            if threshold is None:
+                continue
+            if max_monthly >= threshold:
+                return PreFilterDecision(allowed=True)
+            below_reasons.append(
+                f"{_format_currency_amount(max_monthly, currency)}/month < "
+                f"{_format_currency_amount(threshold, currency)}/month"
+            )
+
+        if below_reasons:
+            return PreFilterDecision(
+                allowed=False,
+                category="compensation",
+                reason=f"compensation below minimum ({'; '.join(below_reasons)})",
+            )
+        return PreFilterDecision(allowed=True)
+
+
+def extract_monthly_compensation_estimates(
+    text: str,
+    *,
+    is_dedicated_field: bool,
+    is_freelance_gig: bool,
+) -> list[tuple[str, float]]:
+    """Extract ``(currency, upper_bound_monthly_equivalent)`` pairs from text."""
+    results: list[tuple[str, float]] = []
+    if not text or not text.strip():
+        return results
+
+    for pattern in (_COMPENSATION_PREFIX_RE, _COMPENSATION_SUFFIX_RE):
+        for match in pattern.finditer(text):
+            start, end = match.span()
+            window = text[max(0, start - 50) : min(len(text), end + 50)]
+            if not is_dedicated_field and _NON_SALARY_PERK_CONTEXT_RE.search(window):
+                continue
+
+            currency = _resolve_currency(
+                symbol=match.groupdict().get("sym") or "",
+                code=match.groupdict().get("code") or "",
+            )
+            if not currency:
+                continue
+
+            lo_val = _parse_numeric_amount(match.group("lo") or "")
+            hi_val = _parse_numeric_amount(match.group("hi") or "") if match.group("hi") else None
+            if lo_val is None:
+                continue
+            upper = max(lo_val, hi_val) if hi_val is not None else lo_val
+            if upper <= 0:
+                continue
+
+            raw_period = (match.group("period") or "").strip().lower()
+            has_explicit_period = bool(raw_period)
+
+            # Skip fixed-price freelance project budgets unless an explicit recurring rate is stated.
+            if not has_explicit_period and (
+                is_freelance_gig or _FIXED_PROJECT_CONTEXT_RE.search(window)
+            ):
+                continue
+
+            # In free-form prose, require an explicit time period to avoid mistaking non-salary figures.
+            if not is_dedicated_field and not has_explicit_period:
+                continue
+
+            monthly = _convert_to_monthly(
+                amount=upper,
+                currency=currency,
+                period=raw_period,
+            )
+            if monthly is not None:
+                results.append((currency, monthly))
+
+    return results
+
+
+def _resolve_currency(*, symbol: str, code: str) -> str:
+    upper_code = code.strip().upper().replace("ZŁ", "PLN").replace("ZL", "PLN")
+    if upper_code in {"USD", "EUR", "PLN"}:
+        return upper_code
+    if upper_code == "$" or symbol == "$":
+        return "USD"
+    if upper_code == "€" or symbol == "€":
+        return "EUR"
+    return ""
+
+
+def _parse_numeric_amount(raw: str) -> float | None:
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return None
+    multiplier = 1.0
+    if cleaned.endswith("k"):
+        multiplier = 1000.0
+        cleaned = cleaned[:-1].strip()
+    cleaned = cleaned.replace(",", "").replace(" ", "")
+    try:
+        return float(cleaned) * multiplier
+    except ValueError:
+        return None
+
+
+def _convert_to_monthly(*, amount: float, currency: str, period: str) -> float | None:
+    if any(tok in period for tok in ("/hr", "/hrs", "/hour", "/hours", "/h", "per hour", "a hour", "hourly", "/godz")):
+        return amount * HOURS_PER_MONTH
+    if any(tok in period for tok in ("/day", "/days", "/d", "per day", "a day", "daily")):
+        return amount * DAYS_PER_MONTH
+    if any(tok in period for tok in ("/week", "/weeks", "/wk", "per week", "weekly")):
+        return amount * WEEKS_PER_MONTH
+    if any(tok in period for tok in ("/year", "/years", "/yr", "/y", "per year", "annually", "annual", "p.a.", "per annum", "/rok", "rocznie")):
+        return amount / MONTHS_PER_YEAR
+    if any(tok in period for tok in ("/month", "/months", "/mo", "/mth", "per month", "monthly", "/mies", "/msc", "miesiecznie")):
+        return amount
+
+    # Dedicated compensation field without explicit unit: infer cleanly by magnitude.
+    if currency == "PLN":
+        if amount < 500:
+            return amount * HOURS_PER_MONTH
+        if amount >= 80_000:
+            return amount / MONTHS_PER_YEAR
+        if amount >= 3_000:
+            return amount
+        return None
+
+    # USD / EUR without explicit period in dedicated compensation field.
+    if amount < 250:
+        return amount * HOURS_PER_MONTH
+    if amount >= 25_000:
+        return amount / MONTHS_PER_YEAR
+    if amount >= 500:
+        return amount
+    return None
+
+
+def _format_currency_amount(amount: float, currency: str) -> str:
+    rounded = int(round(amount))
+    if currency == "USD":
+        return f"${rounded:,}"
+    return f"{rounded:,} {currency}"
 
 
 def normalize_text(value: str) -> str:

@@ -13,6 +13,8 @@ def _make_opp(
     description: str = "Build backend APIs in .NET, Python, and PostgreSQL.",
     location: str = "Remote (EU)",
     organization: str = "Acme Tech",
+    compensation: str = "",
+    opportunity_type_hint: str = "software_engineer",
 ) -> Opportunity:
     return Opportunity(
         id="opp_test",
@@ -20,6 +22,8 @@ def _make_opp(
         organization=organization,
         apply_url="https://example.com/jobs/1",
         opportunity_description=description,
+        opportunity_type_hint=opportunity_type_hint,  # type: ignore[arg-type]
+        compensation=compensation,
         location=location,
         source_name="arbeitnow",
     )
@@ -212,6 +216,67 @@ class TestOpportunityPreFilter(unittest.TestCase):
             with self.subTest(title=title):
                 decision = self.prefilter.evaluate(_make_opp(title=title, location="Remote"))
                 self.assertTrue(decision.allowed, f"Unexpectedly filtered: {decision.reason}")
+
+    def test_rejects_opportunities_below_minimum_monthly_compensation(self) -> None:
+        below_min_cases = [
+            _make_opp(compensation="$1,800–$2,000 USD/month"),
+            _make_opp(compensation="3,500–4,500 EUR/month"),
+            _make_opp(compensation="14,000–18,000 PLN/month"),
+            _make_opp(compensation="12,000 - 15,000 PLN"),
+            _make_opp(description="We offer $25/hr for this remote backend role."),
+            _make_opp(description="Compensation: $45,000/year paid monthly."),
+            _make_opp(description="Salary range is 4k EUR/mo."),
+            _make_opp(
+                title="Freelance Python Developer",
+                opportunity_type_hint="freelance_gig",
+                compensation="$25/hr",
+            ),
+        ]
+        for opp in below_min_cases:
+            with self.subTest(comp=opp.compensation, desc=opp.opportunity_description[:45]):
+                decision = self.prefilter.evaluate(opp)
+                self.assertFalse(decision.allowed, f"Expected reject for {opp.compensation or opp.opportunity_description}")
+                self.assertEqual(decision.category, "compensation")
+                self.assertIn("below minimum", decision.reason.lower())
+
+    def test_allows_opportunities_meeting_threshold_missing_salary_or_fixed_price_gigs(self) -> None:
+        allowed_cases = [
+            _make_opp(compensation="$5,000–$7,000 USD/month"),
+            _make_opp(compensation="22,000–28,000 PLN/month"),
+            _make_opp(compensation="4,000–6,000 EUR/month"),
+            _make_opp(compensation="5k EUR/mo"),
+            _make_opp(description="Competitive rate: $75/hr remote."),
+            _make_opp(description="Base salary $90,000/year."),
+            _make_opp(compensation="", description="Great remote backend role. Salary discussed in interview."),
+            _make_opp(
+                title="Freelance Stripe Integration",
+                opportunity_type_hint="freelance_gig",
+                compensation="$2,500 fixed price",
+                description="Scoped 2-week fixed-price freelance project budget of $2,500.",
+            ),
+            _make_opp(
+                title="Senior Backend Engineer",
+                description="Remote EU role. Includes $1,500/year learning stipend and $1,000 home office allowance.",
+            ),
+        ]
+        for opp in allowed_cases:
+            with self.subTest(comp=opp.compensation, desc=opp.opportunity_description[:45]):
+                decision = self.prefilter.evaluate(opp)
+                self.assertTrue(decision.allowed, f"Unexpectedly filtered: {decision.reason}")
+
+    def test_uses_custom_min_monthly_compensation_from_candidate_json(self) -> None:
+        ctx = CandidateContext(
+            profile=CandidateProfile(
+                full_name="Alex",
+                email="alex@example.com",
+                min_monthly_compensation={"USD": 8000, "EUR": 7000, "PLN": 30000},
+            ),
+            resume_text="Senior Engineer",
+        )
+        pf = OpportunityPreFilter(PreFilterConfig.from_candidate_context(ctx))
+
+        self.assertFalse(pf.evaluate(_make_opp(compensation="$6,000 USD/month")).allowed)
+        self.assertTrue(pf.evaluate(_make_opp(compensation="$8,500 USD/month")).allowed)
 
 
 if __name__ == "__main__":

@@ -495,6 +495,9 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
         self.assertIn("solutions engineer", lowered)
         self.assertIn("high compensation", lowered)
         self.assertIn("do not penalize", lowered)
+        self.assertIn("5,000 usd/month", lowered)
+        self.assertIn("5,000 eur/month", lowered)
+        self.assertIn("20,000 pln/month", lowered)
 
     def test_runner_continues_after_evaluation_error_without_marking_failed_item_seen(
         self,

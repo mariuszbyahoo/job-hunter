@@ -17,6 +17,7 @@ from src.config import (
     DEFAULT_MIN_REQUEST_INTERVAL_SECONDS,
 )
 from src.models import CandidateContext, Opportunity
+from src.prefilter import PreFilterConfig
 from src.schemas import OpportunityEvaluation
 
 logger = logging.getLogger(__name__)
@@ -231,6 +232,21 @@ class OpportunityEvaluator:
         ]
 
         profile = candidate_context.profile
+        prefilter_cfg = PreFilterConfig.from_candidate_context(candidate_context)
+        min_comp_parts = [
+            f"{amount:,} {currency}/month"
+            for currency, amount in prefilter_cfg.min_monthly_compensation
+        ]
+        sections.append(
+            "MINIMUM COMPENSATION POLICY (HARD REQUIREMENT):\n"
+            f"- Minimum acceptable monthly compensation: {', '.join(min_comp_parts)} "
+            "(using ~160 h/month for hourly, ~20 days/month for daily, and /12 for annual rates).\n"
+            "- If the listing explicitly states a maximum compensation below these monthly thresholds "
+            "(excluding scoped fixed-price freelance project budgets), you MUST set should_apply=false "
+            f"and keep fit_score < {min_score}.\n"
+            "- If the listing does NOT state compensation, do NOT penalize it for missing salary."
+        )
+
         if profile is not None and profile.allow_non_coding_it_roles:
             rubric_lines = [
                 "EVALUATION RUBRIC NOTE: The candidate explicitly welcomes high-compensation, "

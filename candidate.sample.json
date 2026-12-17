@@ -7,6 +7,11 @@
   "work_authorization": "Eligible for B2B contract or employment",
   "notice_period": "Available within 2 weeks",
   "salary_expectation": "Competitive (market rate)",
+  "min_monthly_compensation": {
+    "USD": 5000,
+    "EUR": 5000,
+    "PLN": 20000
+  },
   "linkedin": "https://www.linkedin.com/in/your-handle",
   "github": "https://github.com/your-handle",
   "portfolio": "https://your-portfolio.example.com",

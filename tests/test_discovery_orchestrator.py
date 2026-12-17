@@ -18,9 +18,11 @@ from src.discovery.api_providers import (
 from src.discovery.base import DiscoveryConfig
 from src.discovery.orchestrator import OpportunityDiscovery, build_default_providers
 from src.discovery.search_provider import (
+    ALLOWED_SEARCH_ENGINES,
     RawSearchHit,
     WebSearchProvider,
     is_noisy_search_url,
+    resolve_allowed_ddgs_engines,
     search_with_ddgs,
     search_with_tavily,
 )
@@ -406,8 +408,8 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
             def __exit__(self, *args):
                 return False
 
-            def text(self, query: str, max_results: int = 5):
-                del query, max_results
+            def text(self, query: str, max_results: int = 5, backend: str | None = None):
+                del query, max_results, backend
                 return [
                     {
                         "title": "Remote .NET Engineer",
@@ -424,6 +426,95 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
         with mock.patch("src.discovery.search_provider._import_ddgs_class", return_value=None):
             with self.assertRaises(RuntimeError):
                 search_with_ddgs("dotnet remote", 3, 5.0)
+
+    def test_ddgs_search_restricts_backends_strictly_to_google_brave_and_duckduckgo(self) -> None:
+        self.assertEqual(ALLOWED_SEARCH_ENGINES, ("google", "brave", "duckduckgo"))
+
+        # Filtering available ddgs engines never lets disallowed backends through.
+        filtered = resolve_allowed_ddgs_engines(
+            ["brave", "duckduckgo", "yahoo", "startpage", "mojeek", "wikipedia", "grokipedia"]
+        )
+        self.assertEqual(filtered, ("brave", "duckduckgo"))
+        self.assertEqual(
+            resolve_allowed_ddgs_engines(["google", "brave", "duckduckgo", "yahoo"]),
+            ("google", "brave", "duckduckgo"),
+        )
+        self.assertEqual(resolve_allowed_ddgs_engines(["yahoo", "wikipedia"]), ())
+
+        captured_backends: list[str | None] = []
+
+        class _RecordingDDGS:
+            def __init__(self, timeout: int = 10) -> None:
+                del timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def text(self, query: str, max_results: int = 5, backend: str | None = None):
+                del query, max_results
+                captured_backends.append(backend)
+                return [
+                    {
+                        "title": "Senior .NET Engineer",
+                        "href": "https://boards.greenhouse.io/co/jobs/456",
+                        "body": "Build APIs in .NET and PostgreSQL.",
+                    }
+                ]
+
+        with (
+            mock.patch("src.discovery.search_provider._import_ddgs_class", return_value=_RecordingDDGS),
+            mock.patch(
+                "src.discovery.search_provider._get_available_ddgs_text_engines",
+                return_value=("google", "brave", "duckduckgo", "yahoo", "wikipedia", "grokipedia"),
+            ),
+        ):
+            hits = search_with_ddgs("dotnet software engineer remote", 3, 5.0)
+            self.assertEqual(len(hits), 1)
+
+        self.assertEqual(captured_backends, ["google,brave,duckduckgo"])
+        for disallowed in ("auto", "yahoo", "startpage", "mojeek", "wikipedia", "grokipedia"):
+            self.assertNotIn(disallowed, captured_backends[0] or "")
+
+    def test_ddgs_search_falls_back_only_between_allowed_engines(self) -> None:
+        attempted_backends: list[str | None] = []
+
+        class _FallbackDDGS:
+            def __init__(self, timeout: int = 10) -> None:
+                del timeout
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def text(self, query: str, max_results: int = 5, backend: str | None = None):
+                del query, max_results
+                attempted_backends.append(backend)
+                if backend in {"brave,duckduckgo", "brave"}:
+                    raise RuntimeError("Brave rate limited")
+                return [
+                    {
+                        "title": "Freelance Python Integration",
+                        "href": "https://jobs.lever.co/acme/123",
+                        "body": "Stripe webhook sync gig.",
+                    }
+                ]
+
+        with (
+            mock.patch("src.discovery.search_provider._import_ddgs_class", return_value=_FallbackDDGS),
+            mock.patch(
+                "src.discovery.search_provider._get_available_ddgs_text_engines",
+                return_value=("brave", "duckduckgo", "yahoo", "startpage", "mojeek"),
+            ),
+        ):
+            hits = search_with_ddgs("freelance python stripe", 3, 5.0)
+
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(attempted_backends, ["brave,duckduckgo", "brave", "duckduckgo"])
 
 
 if __name__ == "__main__":

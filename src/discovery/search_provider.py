@@ -6,7 +6,7 @@ import hashlib
 import json
 import logging
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -17,6 +17,7 @@ from src.models import CandidateContext, Opportunity
 logger = logging.getLogger(__name__)
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+ALLOWED_SEARCH_ENGINES: tuple[str, ...] = ("google", "brave", "duckduckgo")
 _USER_AGENT = "job-hunter/1.0 (+https://localhost)"
 
 _AD_REDIRECT_HOSTS: tuple[str, ...] = (
@@ -154,12 +155,29 @@ def search_with_tavily(
     return hits
 
 
+def resolve_allowed_ddgs_engines(
+    available_engines: Iterable[str] | None = None,
+) -> tuple[str, ...]:
+    """Restrict search backends strictly to Google, Brave, and DuckDuckGo.
+
+    Excludes all other fallback backends (Yahoo, Startpage, Mojeek, Wikipedia,
+    Grokipedia, and ddgs ``"auto"``). When ``available_engines`` is provided from
+    the installed ``ddgs`` registry, returns the ordered intersection so ``ddgs``
+    cannot silently fall back to ``"auto"``.
+    """
+    if available_engines is None:
+        return ALLOWED_SEARCH_ENGINES
+
+    available_set = {str(name).strip().lower() for name in available_engines if str(name).strip()}
+    return tuple(engine for engine in ALLOWED_SEARCH_ENGINES if engine in available_set)
+
+
 def search_with_ddgs(
     query: str,
     max_results: int,
     timeout_seconds: float,
 ) -> list[RawSearchHit]:
-    """Run a free web search via ``ddgs`` (or legacy ``duckduckgo_search``)."""
+    """Run web search via ``ddgs`` restricted strictly to Google, Brave, and DuckDuckGo."""
     ddgs_cls = _import_ddgs_class()
     if ddgs_cls is None:
         raise RuntimeError(
@@ -167,10 +185,22 @@ def search_with_ddgs(
             "or a TAVILY_API_KEY in .env."
         )
 
-    hits: list[RawSearchHit] = []
-    with ddgs_cls(timeout=int(timeout_seconds)) as ddgs:
-        raw_results = list(ddgs.text(query, max_results=max_results) or [])
+    allowed_engines = resolve_allowed_ddgs_engines(_get_available_ddgs_text_engines())
+    if not allowed_engines:
+        raise RuntimeError(
+            "None of the allowed search engines (google, brave, duckduckgo) are available "
+            "in the installed ddgs package."
+        )
 
+    raw_results = _execute_ddgs_with_allowed_backends(
+        ddgs_cls=ddgs_cls,
+        query=query,
+        max_results=max_results,
+        timeout_seconds=timeout_seconds,
+        allowed_engines=allowed_engines,
+    )
+
+    hits: list[RawSearchHit] = []
     for item in raw_results:
         if not isinstance(item, dict):
             continue
@@ -180,6 +210,66 @@ def search_with_ddgs(
         if url and snippet:
             hits.append(RawSearchHit(title=title, url=url, snippet=snippet))
     return hits
+
+
+def _execute_ddgs_with_allowed_backends(
+    *,
+    ddgs_cls,
+    query: str,
+    max_results: int,
+    timeout_seconds: float,
+    allowed_engines: tuple[str, ...],
+) -> list[dict]:
+    combined_backend = ",".join(allowed_engines)
+    with ddgs_cls(timeout=int(timeout_seconds)) as ddgs:
+        try:
+            results = list(
+                ddgs.text(query, max_results=max_results, backend=combined_backend) or []
+            )
+            if results:
+                return results
+        except Exception as exc:
+            logger.debug(
+                "Combined search backend '%s' failed for %r (%s); trying allowed engines individually.",
+                combined_backend,
+                query,
+                exc,
+            )
+
+        # Graceful fallback strictly across the allowed engines (never 'auto').
+        if len(allowed_engines) <= 1:
+            return []
+
+        last_exc: Exception | None = None
+        for engine in allowed_engines:
+            try:
+                results = list(ddgs.text(query, max_results=max_results, backend=engine) or [])
+                if results:
+                    return results
+            except Exception as exc:
+                last_exc = exc
+                logger.debug(
+                    "Allowed search engine '%s' failed for %r: %s",
+                    engine,
+                    query,
+                    exc,
+                )
+
+        if last_exc is not None:
+            raise last_exc
+        return []
+
+
+def _get_available_ddgs_text_engines() -> tuple[str, ...] | None:
+    try:
+        from ddgs import engines
+
+        text_engines = getattr(engines, "ENGINES", {}).get("text")
+        if isinstance(text_engines, dict) and text_engines:
+            return tuple(str(k).lower() for k in text_engines.keys())
+    except Exception:
+        return None
+    return None
 
 
 class WebSearchProvider:

@@ -61,10 +61,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     discovery_group.add_argument(
+        "--target-matches",
+        type=int,
+        default=None,
+        help=(
+            "Stop immediately once this many qualified opportunities (should_apply=True "
+            "and fit_score >= min_score) have been collected (default: 10)."
+        ),
+    )
+    discovery_group.add_argument(
+        "--max-evaluations",
+        type=int,
+        default=None,
+        help=(
+            "Safety cap on total opportunities evaluated per run so irrelevant feeds "
+            "or API errors cannot loop indefinitely (default: 50)."
+        ),
+    )
+    discovery_group.add_argument(
         "--max-results",
         type=int,
         default=None,
-        help="Maximum number of opportunities to evaluate in this run (default: 15).",
+        help=(
+            "Optional backward-compatible cap on candidate pool / evaluations per run "
+            "(prefer --target-matches and --max-evaluations)."
+        ),
     )
     discovery_group.add_argument(
         "--ignore-seen",
@@ -242,11 +263,13 @@ def build_discovery_config(
         enabled_providers = config.discovery_providers
 
     if cli_max_results is not None:
-        resolved_max_results = cli_max_results
+        resolved_pool_size = cli_max_results
+    elif profile_disc is not None and profile_disc.max_evaluations is not None:
+        resolved_pool_size = profile_disc.max_evaluations
     elif profile_disc is not None and profile_disc.max_results is not None:
-        resolved_max_results = profile_disc.max_results
+        resolved_pool_size = profile_disc.max_results
     else:
-        resolved_max_results = config.max_results
+        resolved_pool_size = config.max_evaluations
 
     resolved_remotive_category = (
         profile_disc.remotive_category
@@ -256,8 +279,8 @@ def build_discovery_config(
 
     return DiscoveryConfig(
         enabled_providers=enabled_providers,
-        max_results=resolved_max_results,
-        per_provider_limit=max(resolved_max_results, 10),
+        max_results=resolved_pool_size,
+        per_provider_limit=max(resolved_pool_size, 25),
         ignore_seen=config.ignore_seen,
         extra_rss_feeds=profile_disc.extra_rss_feeds if profile_disc is not None else (),
         custom_queries=profile_disc.custom_queries if profile_disc is not None else (),
@@ -310,6 +333,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         config = AppConfig.from_env(
             min_score=args.min_score,
             max_steps=args.max_steps,
+            target_matches=args.target_matches,
+            max_evaluations=args.max_evaluations,
             max_results=args.max_results,
             cv_text_path=args.cv_text,
             cv_pdf_path=args.cv_pdf,
@@ -343,7 +368,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 config=config,
                 candidate_context=candidate_context,
                 cli_providers=args.providers,
-                cli_max_results=args.max_results,
+                cli_max_results=args.max_evaluations or args.max_results,
             )
             providers = build_default_providers(discovery_cfg)
             discovery = OpportunityDiscovery(
@@ -355,7 +380,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             print(
                 f"Discovering opportunities via: {', '.join(p.provider_name for p in providers)} "
-                f"(max_results={discovery_cfg.max_results}, ignore_seen={discovery_cfg.ignore_seen})"
+                f"(target_matches={config.target_matches}, "
+                f"max_evaluations={discovery_cfg.max_results}, "
+                f"ignore_seen={discovery_cfg.ignore_seen})"
             )
             disc_result = discovery.discover(candidate_context)
             discovered_opportunities = disc_result.opportunities
@@ -379,12 +406,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             opportunities = _merge_opportunities(
                 manual_opportunities,
                 discovered_opportunities,
-                max_results=config.max_results,
+                max_results=config.max_evaluations,
             )
         elif use_autonomous_discovery:
             opportunities = discovered_opportunities
         else:
-            opportunities = manual_opportunities[: config.max_results]
+            opportunities = manual_opportunities[: config.max_evaluations]
 
         if args.opportunity_id:
             opportunities = [

@@ -32,6 +32,18 @@ class OpportunityRunSummary:
     executed_actions: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class RunStats:
+    """Aggregate metrics and termination reason for an ApplicationRunner batch."""
+
+    evaluated: int
+    qualified: int
+    rejected: int
+    failed: int
+    unprocessed: int
+    stop_reason: str
+
+
 class ApplicationRunner:
     """Coordinates content-based evaluation, Playwright form assistance, and handoff."""
 
@@ -55,6 +67,12 @@ class ApplicationRunner:
         self._notifier = notifier
         self._seen_store = seen_store
         self._input_fn = input_fn
+        self._last_run_stats: RunStats | None = None
+
+    @property
+    def last_run_stats(self) -> RunStats | None:
+        """Return aggregate statistics from the most recent ``run_all`` execution."""
+        return self._last_run_stats
 
     def run_all(
         self,
@@ -62,24 +80,51 @@ class ApplicationRunner:
         *,
         candidate_context: CandidateContext,
     ) -> list[OpportunityRunSummary]:
-        """Evaluate and (when eligible) assist with applications for each opportunity."""
+        """Evaluate opportunities until ``target_matches`` are collected or safety cap is reached."""
         summaries: list[OpportunityRunSummary] = []
         total = len(opportunities)
+        target_matches = self._config.target_matches
+        max_evaluations = self._config.max_evaluations
+
+        qualified = 0
+        rejected = 0
+        failed = 0
+        attempts = 0
+        stop_reason = "Exhausted all available opportunities."
 
         for idx, opportunity in enumerate(opportunities, start=1):
+            if qualified >= target_matches:
+                stop_reason = (
+                    f"Reached target of {target_matches} qualified opportunities "
+                    "(should_apply=True)."
+                )
+                break
+            if attempts >= max_evaluations:
+                stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+                break
+
             print(f"\n{'=' * 72}")
-            print(f"[{idx}/{total}] {opportunity.title} — {opportunity.organization}")
+            print(
+                f"[{idx}/{total}] {opportunity.title} — {opportunity.organization} "
+                f"(qualified {qualified}/{target_matches})"
+            )
             print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
             print(f"{'=' * 72}")
 
+            attempts += 1
             try:
                 summary = self.run_single(
                     opportunity=opportunity,
                     candidate_context=candidate_context,
                 )
                 summaries.append(summary)
+                if passes_application_gate(summary.evaluation, self._config.min_score):
+                    qualified += 1
+                else:
+                    rejected += 1
             except EvaluationError as exc:
                 # Do not mark failed evaluations as seen so transient errors can be retried later.
+                failed += 1
                 logger.error(
                     "Evaluation failed for '%s' (%s); skipping without marking as seen: %s",
                     opportunity.title,
@@ -91,6 +136,26 @@ class ApplicationRunner:
                     f"(left unseen for future retry): {exc}"
                 )
 
+            if qualified >= target_matches:
+                stop_reason = (
+                    f"Reached target of {target_matches} qualified opportunities "
+                    "(should_apply=True)."
+                )
+                break
+            if attempts >= max_evaluations and idx < total:
+                stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+                break
+
+        stats = RunStats(
+            evaluated=qualified + rejected,
+            qualified=qualified,
+            rejected=rejected,
+            failed=failed,
+            unprocessed=max(0, total - attempts),
+            stop_reason=stop_reason,
+        )
+        self._last_run_stats = stats
+        _print_run_summary(stats)
         return summaries
 
     def run_single(
@@ -312,3 +377,24 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
         print("Pitch Points:")
         for point in evaluation.tailored_pitch_points:
             print(f"  - {point}")
+
+
+def _print_run_summary(stats: RunStats) -> None:
+    logger.info(
+        "Run summary: stop_reason=%r evaluated=%d qualified=%d rejected=%d failed=%d unprocessed=%d",
+        stats.stop_reason,
+        stats.evaluated,
+        stats.qualified,
+        stats.rejected,
+        stats.failed,
+        stats.unprocessed,
+    )
+    print(f"\n{'=' * 72}")
+    print("RUN SUMMARY")
+    print(f"Stop Reason : {stats.stop_reason}")
+    print(
+        f"Evaluated   : {stats.evaluated} "
+        f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
+        f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
+    )
+    print(f"{'=' * 72}")

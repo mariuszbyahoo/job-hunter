@@ -9,7 +9,9 @@ from pathlib import Path
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_MIN_SCORE = 70
 DEFAULT_MAX_STEPS = 8
-DEFAULT_MAX_RESULTS = 15
+DEFAULT_TARGET_MATCHES = 10
+DEFAULT_MAX_EVALUATIONS = 50
+DEFAULT_MAX_RESULTS = 50
 DEFAULT_EVALUATION_TEMPERATURE = 0.15
 DEFAULT_PLANNER_TEMPERATURE = 0.15
 
@@ -45,6 +47,8 @@ class AppConfig:
     gemini_model: str = DEFAULT_GEMINI_MODEL
     min_score: int = DEFAULT_MIN_SCORE
     max_steps: int = DEFAULT_MAX_STEPS
+    target_matches: int = DEFAULT_TARGET_MATCHES
+    max_evaluations: int = DEFAULT_MAX_EVALUATIONS
     max_results: int = DEFAULT_MAX_RESULTS
     cv_text_path: Path | None = DEFAULT_CV_TEXT_PATH
     cv_pdf_path: Path | None = None
@@ -69,6 +73,14 @@ class AppConfig:
             )
         if self.max_steps < 1:
             raise ConfigurationError(f"max_steps must be at least 1, got {self.max_steps}.")
+        if self.target_matches < 1:
+            raise ConfigurationError(
+                f"target_matches must be at least 1, got {self.target_matches}."
+            )
+        if self.max_evaluations < 1:
+            raise ConfigurationError(
+                f"max_evaluations must be at least 1, got {self.max_evaluations}."
+            )
         if self.max_results < 1:
             raise ConfigurationError(
                 f"max_results must be at least 1, got {self.max_results}."
@@ -81,6 +93,8 @@ class AppConfig:
         env_file: Path | None = None,
         min_score: int | None = None,
         max_steps: int | None = None,
+        target_matches: int | None = None,
+        max_evaluations: int | None = None,
         max_results: int | None = None,
         cv_text_path: Path | None = None,
         cv_pdf_path: Path | None = None,
@@ -108,11 +122,25 @@ class AppConfig:
             if max_steps is not None
             else _parse_int_env("MAX_STEPS", DEFAULT_MAX_STEPS)
         )
+        resolved_target_matches = (
+            target_matches
+            if target_matches is not None
+            else _parse_int_env("TARGET_MATCHES", DEFAULT_TARGET_MATCHES)
+        )
         resolved_max_results = (
             max_results
             if max_results is not None
             else _parse_int_env("MAX_RESULTS", DEFAULT_MAX_RESULTS)
         )
+        if max_evaluations is not None:
+            resolved_max_evaluations = max_evaluations
+        elif max_results is not None:
+            resolved_max_evaluations = max_results
+        else:
+            resolved_max_evaluations = _parse_int_env(
+                "MAX_EVALUATIONS",
+                resolved_max_results,
+            )
         resolved_model = (
             gemini_model or os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
         )
@@ -132,6 +160,8 @@ class AppConfig:
             gemini_model=resolved_model,
             min_score=resolved_min_score,
             max_steps=resolved_max_steps,
+            target_matches=resolved_target_matches,
+            max_evaluations=resolved_max_evaluations,
             max_results=resolved_max_results,
             cv_text_path=cv_text_path if cv_text_path is not None else env_cv_text,
             cv_pdf_path=cv_pdf_path if cv_pdf_path is not None else env_cv_pdf,

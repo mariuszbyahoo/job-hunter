@@ -407,6 +407,113 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
         self.assertFalse(summary.browser_launched)
         self.assertIn("Skipped browser launch", summary.stop_reason)
 
+    def test_runner_stops_immediately_after_reaching_target_matches(self) -> None:
+        opportunities = [
+            _make_opportunity(f"opp_{i}", f"https://example.com/jobs/{i}", f"Role {i}")
+            for i in range(1, 7)
+        ]
+        # opp_1: PASS (1), opp_2: REJECT, opp_3: PASS (2 -> target met!), opp_4..6: never evaluated
+        eval_map: dict[str, OpportunityEvaluation | Exception] = {
+            "opp_1": OpportunityEvaluation(
+                fit_score=85, opportunity_type="software_engineer", should_apply=True, summary="Match 1"
+            ),
+            "opp_2": OpportunityEvaluation(
+                fit_score=45, opportunity_type="software_engineer", should_apply=False, summary="No match"
+            ),
+            "opp_3": OpportunityEvaluation(
+                fit_score=78, opportunity_type="freelance_gig", should_apply=True, summary="Match 2"
+            ),
+            "opp_4": AssertionError("opp_4 should not be evaluated after target_matches=2 is reached"),
+            "opp_5": AssertionError("opp_5 should not be evaluated after target_matches=2 is reached"),
+            "opp_6": AssertionError("opp_6 should not be evaluated after target_matches=2 is reached"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            config = AppConfig(
+                gemini_api_key="test-key",
+                min_score=70,
+                target_matches=2,
+                max_evaluations=10,
+                evaluate_only=True,
+            )
+            runner = ApplicationRunner(
+                config=config,
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=None,  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                seen_store=store,
+            )
+            summaries = runner.run_all(
+                opportunities,
+                candidate_context=CandidateContext(profile=None, resume_text="Python"),
+            )
+
+            self.assertEqual([s.opportunity.id for s in summaries], ["opp_1", "opp_2", "opp_3"])
+            self.assertIsNotNone(runner.last_run_stats)
+            assert runner.last_run_stats is not None
+            self.assertEqual(runner.last_run_stats.evaluated, 3)
+            self.assertEqual(runner.last_run_stats.qualified, 2)
+            self.assertEqual(runner.last_run_stats.rejected, 1)
+            self.assertEqual(runner.last_run_stats.unprocessed, 3)
+            self.assertTrue(store.is_seen(opportunities[0]))
+            self.assertTrue(store.is_seen(opportunities[2]))
+            # Unprocessed opportunities stay unseen for the next run.
+            self.assertFalse(store.is_seen(opportunities[3]))
+
+    def test_runner_respects_max_evaluations_safety_cap_on_rejects_and_errors(self) -> None:
+        opportunities = [
+            _make_opportunity(f"opp_{i}", f"https://example.com/jobs/{i}", f"Role {i}")
+            for i in range(1, 6)
+        ]
+        eval_map: dict[str, OpportunityEvaluation | Exception] = {
+            "opp_1": OpportunityEvaluation(
+                fit_score=30, opportunity_type="software_engineer", should_apply=False, summary="Low"
+            ),
+            "opp_2": EvaluationError("503 UNAVAILABLE"),
+            "opp_3": OpportunityEvaluation(
+                fit_score=50, opportunity_type="software_engineer", should_apply=False, summary="Low"
+            ),
+            "opp_4": AssertionError("opp_4 must not run beyond max_evaluations=3"),
+            "opp_5": AssertionError("opp_5 must not run beyond max_evaluations=3"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            config = AppConfig(
+                gemini_api_key="test-key",
+                min_score=70,
+                target_matches=10,
+                max_evaluations=3,
+                evaluate_only=True,
+            )
+            runner = ApplicationRunner(
+                config=config,
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=None,  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                seen_store=store,
+            )
+            summaries = runner.run_all(
+                opportunities,
+                candidate_context=CandidateContext(profile=None, resume_text="Python"),
+            )
+
+            self.assertEqual([s.opportunity.id for s in summaries], ["opp_1", "opp_3"])
+            assert runner.last_run_stats is not None
+            self.assertEqual(runner.last_run_stats.evaluated, 2)
+            self.assertEqual(runner.last_run_stats.qualified, 0)
+            self.assertEqual(runner.last_run_stats.rejected, 2)
+            self.assertEqual(runner.last_run_stats.failed, 1)
+            self.assertEqual(runner.last_run_stats.unprocessed, 2)
+            self.assertIn("safety cap", runner.last_run_stats.stop_reason.lower())
+            self.assertFalse(store.is_seen(opportunities[1]))  # errored item left unseen
+            self.assertFalse(store.is_seen(opportunities[3]))  # unreached item left unseen
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,7 +26,8 @@ class TestDiscoveryQueryBuilder(unittest.TestCase):
 
         skills = extract_candidate_skills(ctx, max_skills=6)
         self.assertEqual(skills[0], "Python")
-        self.assertEqual(skills[1], "C# / .NET")
+        self.assertEqual(skills[1], "C#")
+        self.assertEqual(skills[2], ".NET")
         self.assertIn("Stripe", skills)
         self.assertIn("PostgreSQL", skills)
         # Ensure Python is not duplicated from resume_text.
@@ -68,6 +69,37 @@ class TestDiscoveryQueryBuilder(unittest.TestCase):
         self.assertEqual(queries[0].query, "freelance Python Stripe webhook gig")
         self.assertEqual(queries[0].opportunity_type_hint, "freelance_gig")
         self.assertTrue(any("Python" in q.query for q in queries[1:]))
+
+    def test_splits_slash_delimited_stack_into_clean_concise_queries(self) -> None:
+        profile = CandidateProfile(
+            full_name="Test Engineer",
+            email="test@example.com",
+            work_modes=("Remote",),
+            freelance=FreelancePreferences(
+                preferred_stack=(
+                    "C# / .NET / ASP.NET Core Web API",
+                    "SQL Server / T-SQL",
+                    "React / TypeScript",
+                    "Docker / Traefik / GitHub Actions",
+                ),
+                services_offered=(
+                    "Backend API development (ASP.NET Core Web API) & third-party integrations",
+                ),
+            ),
+        )
+        ctx = CandidateContext(profile=profile, resume_text="")
+
+        skills = extract_candidate_skills(ctx, max_skills=6)
+        for skill in skills:
+            self.assertNotIn("/", skill)
+            self.assertLessEqual(len(skill.split()), 3)
+
+        queries = build_search_queries(ctx, max_queries=6)
+        self.assertGreaterEqual(len(queries), 3)
+        for sq in queries:
+            self.assertNotIn("/", sq.query)
+            self.assertNotIn('"', sq.query)
+            self.assertLessEqual(len(sq.query.split()), 10)
 
 
 if __name__ == "__main__":

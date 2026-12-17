@@ -84,6 +84,8 @@ class DiscoveryPreferences:
     extra_rss_feeds: tuple[str, ...] = ()
     custom_queries: tuple[str, ...] = ()
     remotive_category: str = ""
+    target_matches: int | None = None
+    max_evaluations: int | None = None
     max_results: int | None = None
 
 
@@ -142,6 +144,8 @@ class CandidateProfile:
         if not isinstance(discovery_raw, dict):
             raise ValueError("'discovery' field in candidate profile must be an object.")
         raw_max_results = discovery_raw.get("max_results")
+        raw_target_matches = discovery_raw.get("target_matches")
+        raw_max_evaluations = discovery_raw.get("max_evaluations")
         discovery = DiscoveryPreferences(
             enabled_providers=tuple(
                 str(x).strip()
@@ -159,6 +163,8 @@ class CandidateProfile:
                 if str(x).strip()
             ),
             remotive_category=str(discovery_raw.get("remotive_category", "")).strip(),
+            target_matches=int(raw_target_matches) if raw_target_matches is not None else None,
+            max_evaluations=int(raw_max_evaluations) if raw_max_evaluations is not None else None,
             max_results=int(raw_max_results) if raw_max_results is not None else None,
         )
 

@@ -80,13 +80,13 @@ cp candidate.sample.json candidate.json
 
 Autonomous web discovery is enabled via `--discover` (and is also the default when no local `--opportunities`, `--feed`, or `--description-file` flag is passed).
 
-### 1. Autonomous Dry-Run (Evaluate Discovered Web Listings Without Browser)
+### 1. Autonomous Dry-Run (Evaluate Until 10 Qualified Matches, No Browser)
 
 ```bash
-python job-hunter.py --discover --max-results 10 --evaluate-only
+python job-hunter.py --discover --target-matches 10 --max-evaluations 50 --evaluate-only
 ```
 
-*(Or simply `python job-hunter.py --evaluate-only`, which defaults to autonomous discovery.)*
+*(Or simply `python job-hunter.py --evaluate-only`, which defaults to autonomous discovery, stops once 10 `should_apply=True` matches are collected, and enforces a 50-evaluation safety cap.)*
 
 ### 2. Autonomous Discovery with Specific Providers
 

@@ -9,7 +9,8 @@ from src.models import CandidateContext, OpportunityTypeHint
 
 # Curated technical skills recognized from free-form resume text when preferred_stack is absent.
 _KNOWN_TECH_KEYWORDS: tuple[tuple[str, str], ...] = (
-    (r"\bc#\b|\b\.net\b|\basp\.net\b", ".NET C#"),
+    (r"\bc#\b", "C#"),
+    (r"\b\.net\b|\basp\.net\b", ".NET"),
     (r"\bpython\b", "Python"),
     (r"\btypescript\b", "TypeScript"),
     (r"\breact\b", "React"),
@@ -39,6 +40,12 @@ _FREELANCE_INTENT_KEYWORDS: tuple[str, ...] = (
     "integration",
 )
 
+_SKILL_SPLIT_RE = re.compile(r"\s*[/|,]\s*")
+_PARENS_RE = re.compile(r"\([^)]*\)")
+_TRAILING_NOISE_RE = re.compile(r"\b(web\s+api|framework|ecosystem)\b", flags=re.IGNORECASE)
+_MAX_SKILL_WORDS = 3
+_MAX_QUERY_WORDS = 10
+
 
 @dataclass(frozen=True)
 class SearchQuery:
@@ -48,19 +55,40 @@ class SearchQuery:
     opportunity_type_hint: OpportunityTypeHint
 
 
+def normalize_skill_terms(raw_skill: str) -> list[str]:
+    """Split slash/comma-delimited stack labels into concise, engine-friendly skill terms.
+
+    For example, ``"C# / .NET / ASP.NET Core Web API"`` becomes
+    ``["C#", ".NET", "ASP.NET Core"]``.
+    """
+    cleaned = _PARENS_RE.sub(" ", raw_skill).strip()
+    if not cleaned:
+        return []
+
+    terms: list[str] = []
+    for part in _SKILL_SPLIT_RE.split(cleaned):
+        candidate = _TRAILING_NOISE_RE.sub("", part)
+        candidate = " ".join(candidate.split()).strip(" -–—:")
+        if not candidate:
+            continue
+        words = candidate.split()
+        if len(words) > _MAX_SKILL_WORDS:
+            candidate = " ".join(words[:_MAX_SKILL_WORDS])
+        terms.append(candidate)
+    return terms
+
+
 def extract_candidate_skills(candidate_context: CandidateContext, *, max_skills: int = 6) -> list[str]:
-    """Extract ordered, deduplicated technical skills from candidate.json and resume text."""
+    """Extract ordered, deduplicated, concise skills from candidate.json and resume text."""
     ordered: list[str] = []
     seen_lower: set[str] = set()
 
     def _add(skill: str) -> None:
-        cleaned = skill.strip()
-        if not cleaned:
-            return
-        key = cleaned.lower()
-        if key not in seen_lower:
-            seen_lower.add(key)
-            ordered.append(cleaned)
+        for term in normalize_skill_terms(skill):
+            key = term.lower()
+            if key not in seen_lower:
+                seen_lower.add(key)
+                ordered.append(term)
 
     if candidate_context.profile is not None:
         for skill in candidate_context.profile.freelance.preferred_stack:
@@ -81,12 +109,14 @@ def build_search_queries(
     custom_queries: tuple[str, ...] = (),
     max_queries: int = 6,
 ) -> list[SearchQuery]:
-    """Generate balanced web search queries covering both SWE roles and freelance coding gigs."""
+    """Generate concise, slash-free search queries covering SWE roles and freelance gigs."""
     queries: list[SearchQuery] = []
     seen_queries: set[str] = set()
 
     def _append(query_text: str, hint: OpportunityTypeHint) -> None:
-        normalized = " ".join(query_text.split()).strip()
+        sanitized = query_text.replace("/", " ").replace('"', "")
+        words = sanitized.split()[:_MAX_QUERY_WORDS]
+        normalized = " ".join(words).strip()
         if not normalized or normalized.lower() in seen_queries:
             return
         seen_queries.add(normalized.lower())
@@ -109,18 +139,18 @@ def build_search_queries(
 
     # 1. Full-time / contract Software Engineer queries
     _append(
-        f'"{primary_skill}" "Software Engineer" {remote_pref} apply',
+        f"{skill_pair} Software Engineer {remote_pref} apply",
         "software_engineer",
     )
     if secondary_skill:
         _append(
-            f'Senior {skill_pair} Developer {remote_pref} B2B OR contract job',
+            f"Senior {skill_pair} Developer {remote_pref} contract job",
             "software_engineer",
         )
 
     # 2. Freelance coding gigs / scoped contract tasks
     _append(
-        f'freelance {primary_skill} developer gig OR contract remote',
+        f"freelance {primary_skill} developer contract {remote_pref}",
         "freelance_gig",
     )
 
@@ -130,27 +160,26 @@ def build_search_queries(
         else ()
     )
     if services:
-        # Derive concise search phrase from the first listed freelance service.
         short_service = _condense_service_phrase(services[0])
         _append(
-            f'freelance {primary_skill} {short_service} contract OR project',
+            f"freelance {primary_skill} {short_service} contract",
             "freelance_gig",
         )
     elif len(skills) >= 3:
         _append(
-            f'freelance {skills[0]} {skills[2]} integration OR automation contract',
+            f"freelance {skills[0]} {skills[2]} integration automation contract",
             "freelance_gig",
         )
     else:
         _append(
-            f'freelance {skill_pair} API integration OR automation script gig',
+            f"freelance {skill_pair} API integration automation gig",
             "freelance_gig",
         )
 
-    # 3. Extra stack-specific gig query if a third distinct skill is present (e.g. Stripe / Python / .NET)
+    # 3. Extra stack-specific gig query if a third distinct skill is present
     if len(skills) >= 3:
         _append(
-            f'contract {skills[1]} {skills[2]} developer remote',
+            f"contract {skills[1]} {skills[2]} developer {remote_pref}",
             "freelance_gig",
         )
 
@@ -170,7 +199,8 @@ def _infer_work_mode_term(candidate_context: CandidateContext) -> str:
 
 
 def _condense_service_phrase(service: str) -> str:
-    words = re.findall(r"[A-Za-z0-9+#.-]+", service)
+    without_parens = _PARENS_RE.sub(" ", service)
+    words = re.findall(r"[A-Za-z0-9+#.-]+", without_parens)
     stop_words = {"and", "or", "with", "for", "the", "a", "an", "of", "to"}
     meaningful = [w for w in words if w.lower() not in stop_words]
-    return " ".join(meaningful[:4]) or "backend integration"
+    return " ".join(meaningful[:3]) or "backend integration"

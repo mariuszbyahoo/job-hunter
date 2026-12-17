@@ -1,0 +1,286 @@
+"""Zero-login public job API and RSS feed providers for autonomous discovery."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import json
+import logging
+import re
+import urllib.request
+from collections.abc import Callable, Sequence
+from typing import Any
+from urllib.parse import urlencode
+
+from src.discovery.base import DEFAULT_PER_PROVIDER_LIMIT
+from src.models import CandidateContext, Opportunity, OpportunityTypeHint
+from src.sources import FeedOpportunitySource, OpportunitySourceError
+
+logger = logging.getLogger(__name__)
+
+REMOTIVE_API_URL = "https://remotive.com/api/remote-jobs"
+ARBEITNOW_API_URL = "https://www.arbeitnow.com/api/job-board-api"
+DEFAULT_WWR_RSS_FEEDS: tuple[str, ...] = (
+    "https://weworkremotely.com/categories/remote-programming-jobs.rss",
+    "https://weworkremotely.com/categories/remote-back-end-programming-jobs.rss",
+    "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss",
+)
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_WHITESPACE_RE = re.compile(r"\s+")
+_USER_AGENT = "job-hunter/1.0 (+https://localhost)"
+
+JsonFetcher = Callable[[str, float], Any]
+
+
+def fetch_json_url(url: str, timeout_seconds: float) -> Any:
+    """Fetch and parse a JSON payload over HTTP(S) using the standard library."""
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json", "User-Agent": _USER_AGENT},
+    )
+    with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+class RemotiveProvider:
+    """Discovers remote software engineering and contract jobs via the public Remotive API."""
+
+    def __init__(
+        self,
+        *,
+        category: str = "software-dev",
+        timeout_seconds: float = 15.0,
+        json_fetcher: JsonFetcher = fetch_json_url,
+    ) -> None:
+        self._category = category
+        self._timeout_seconds = timeout_seconds
+        self._json_fetcher = json_fetcher
+
+    @property
+    def provider_name(self) -> str:
+        return "remotive"
+
+    def discover(
+        self,
+        candidate_context: CandidateContext,
+        *,
+        limit: int = DEFAULT_PER_PROVIDER_LIMIT,
+    ) -> list[Opportunity]:
+        del candidate_context  # Remotive returns full descriptions; Gemini evaluates full content.
+        query = urlencode({"category": self._category, "limit": max(1, limit)})
+        url = f"{REMOTIVE_API_URL}?{query}"
+        payload = self._json_fetcher(url, self._timeout_seconds)
+        raw_jobs = payload.get("jobs", []) if isinstance(payload, dict) else []
+
+        results: list[Opportunity] = []
+        for raw in raw_jobs[:limit]:
+            if not isinstance(raw, dict):
+                continue
+            apply_url = str(raw.get("url") or "").strip()
+            description = _clean_html(str(raw.get("description") or ""))
+            if not apply_url or not description:
+                continue
+
+            title = str(raw.get("title") or "Untitled Role").strip()
+            company = str(raw.get("company_name") or "Unknown").strip()
+            job_type = str(raw.get("job_type") or "").strip()
+            type_hint: OpportunityTypeHint = (
+                "freelance_gig"
+                if any(token in job_type.lower() for token in ("freelance", "contract"))
+                else "software_engineer"
+            )
+            raw_tags = raw.get("tags") or []
+            requirements = (
+                tuple(str(tag).strip() for tag in raw_tags if str(tag).strip())
+                if isinstance(raw_tags, list)
+                else ()
+            )
+            opp_id = f"remotive_{raw.get('id') or _stable_hash(apply_url)}"
+            results.append(
+                Opportunity(
+                    id=opp_id,
+                    title=title,
+                    organization=company,
+                    apply_url=apply_url,
+                    opportunity_description=description,
+                    opportunity_type_hint=type_hint,
+                    compensation=str(raw.get("salary") or "").strip(),
+                    location=str(raw.get("candidate_required_location") or "Remote").strip(),
+                    engagement_model=job_type,
+                    source_name=self.provider_name,
+                    requirements=requirements,
+                )
+            )
+        return results
+
+
+class ArbeitnowProvider:
+    """Discovers European and remote software engineering roles via the public Arbeitnow API."""
+
+    def __init__(
+        self,
+        *,
+        timeout_seconds: float = 15.0,
+        json_fetcher: JsonFetcher = fetch_json_url,
+    ) -> None:
+        self._timeout_seconds = timeout_seconds
+        self._json_fetcher = json_fetcher
+
+    @property
+    def provider_name(self) -> str:
+        return "arbeitnow"
+
+    def discover(
+        self,
+        candidate_context: CandidateContext,
+        *,
+        limit: int = DEFAULT_PER_PROVIDER_LIMIT,
+    ) -> list[Opportunity]:
+        del candidate_context
+        payload = self._json_fetcher(ARBEITNOW_API_URL, self._timeout_seconds)
+        raw_jobs = payload.get("data", []) if isinstance(payload, dict) else []
+
+        results: list[Opportunity] = []
+        for raw in raw_jobs[:limit]:
+            if not isinstance(raw, dict):
+                continue
+            apply_url = str(raw.get("url") or "").strip()
+            description = _clean_html(str(raw.get("description") or ""))
+            if not apply_url or not description:
+                continue
+
+            title = str(raw.get("title") or "Untitled Role").strip()
+            company = str(raw.get("company_name") or "Unknown").strip()
+            location = str(raw.get("location") or "").strip()
+            if raw.get("remote") and "remote" not in location.lower():
+                location = f"{location} (Remote)".strip() if location else "Remote"
+
+            raw_job_types = raw.get("job_types") or []
+            engagement = (
+                ", ".join(str(x).strip() for x in raw_job_types if str(x).strip())
+                if isinstance(raw_job_types, list)
+                else ""
+            )
+            type_hint: OpportunityTypeHint = (
+                "freelance_gig"
+                if any(token in engagement.lower() for token in ("freelance", "contract"))
+                else "software_engineer"
+            )
+            raw_tags = raw.get("tags") or []
+            requirements = (
+                tuple(str(tag).strip() for tag in raw_tags if str(tag).strip())
+                if isinstance(raw_tags, list)
+                else ()
+            )
+            slug = str(raw.get("slug") or _stable_hash(apply_url)).strip()
+            results.append(
+                Opportunity(
+                    id=f"arbeitnow_{slug}",
+                    title=title,
+                    organization=company,
+                    apply_url=apply_url,
+                    opportunity_description=description,
+                    opportunity_type_hint=type_hint,
+                    location=location,
+                    engagement_model=engagement,
+                    source_name=self.provider_name,
+                    requirements=requirements,
+                )
+            )
+        return results
+
+
+class WeWorkRemotelyProvider:
+    """Discovers remote engineering roles from We Work Remotely and optional custom RSS feeds."""
+
+    def __init__(
+        self,
+        *,
+        feed_urls: Sequence[str] = DEFAULT_WWR_RSS_FEEDS,
+        extra_feed_urls: Sequence[str] = (),
+        timeout_seconds: float = 15.0,
+        feed_source_factory: Callable[[str, str, float], FeedOpportunitySource] | None = None,
+    ) -> None:
+        combined: list[str] = []
+        seen: set[str] = set()
+        for url in (*feed_urls, *extra_feed_urls):
+            cleaned = url.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                combined.append(cleaned)
+        self._feed_urls = tuple(combined)
+        self._timeout_seconds = timeout_seconds
+        self._feed_source_factory = feed_source_factory or _default_feed_source
+
+    @property
+    def provider_name(self) -> str:
+        return "weworkremotely"
+
+    def discover(
+        self,
+        candidate_context: CandidateContext,
+        *,
+        limit: int = DEFAULT_PER_PROVIDER_LIMIT,
+    ) -> list[Opportunity]:
+        del candidate_context
+        collected: list[Opportunity] = []
+        errors: list[str] = []
+
+        for idx, feed_url in enumerate(self._feed_urls, start=1):
+            if len(collected) >= limit:
+                break
+            source = self._feed_source_factory(
+                feed_url,
+                f"{self.provider_name}_{idx}",
+                self._timeout_seconds,
+            )
+            try:
+                items = source.fetch()
+            except OpportunitySourceError as exc:
+                logger.warning("RSS feed '%s' failed: %s", feed_url, exc)
+                errors.append(str(exc))
+                continue
+
+            for item in items:
+                collected.append(
+                    Opportunity(
+                        id=item.id,
+                        title=item.title,
+                        organization=item.organization,
+                        apply_url=item.apply_url,
+                        opportunity_description=item.opportunity_description,
+                        opportunity_type_hint="software_engineer",
+                        location=item.location or "Remote",
+                        source_name=self.provider_name,
+                    )
+                )
+                if len(collected) >= limit:
+                    break
+
+        if not collected and errors:
+            raise RuntimeError(f"All RSS feeds failed: {'; '.join(errors)}")
+        return collected[:limit]
+
+
+def _default_feed_source(
+    feed_url: str,
+    source_name: str,
+    timeout_seconds: float,
+) -> FeedOpportunitySource:
+    return FeedOpportunitySource(
+        feed_url,
+        source_name=source_name,
+        default_type_hint="software_engineer",
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _clean_html(raw: str) -> str:
+    unescaped = html.unescape(raw)
+    without_tags = _HTML_TAG_RE.sub(" ", unescaped)
+    return _WHITESPACE_RE.sub(" ", without_tags).strip()
+
+
+def _stable_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]

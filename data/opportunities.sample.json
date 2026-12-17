@@ -1,0 +1,54 @@
+{
+  "opportunities": [
+    {
+      "id": "swe-backend-python-001",
+      "title": "Senior Backend Software Engineer (Python / APIs)",
+      "organization": "Northstar Cloud Systems",
+      "opportunity_type": "software_engineer",
+      "compensation": "26,000 - 31,000 PLN net B2B / month",
+      "location": "Remote (EU timezone)",
+      "engagement_model": "Full-time B2B or Employment Contract",
+      "apply_url": "https://example.com/careers/senior-backend-python-apply",
+      "requirements": [
+        "4+ years of production Python backend development (FastAPI or Django)",
+        "Strong PostgreSQL schema design and query optimization skills",
+        "Experience building resilient third-party API integrations and webhooks",
+        "Familiarity with Docker, CI/CD, and automated testing (pytest)"
+      ],
+      "opportunity_description": "We are looking for a Senior Backend Software Engineer to join our core platform team building multi-tenant billing and integration services. You will own API design in Python (FastAPI), optimize PostgreSQL workloads, implement idempotent webhook consumers for Stripe and CRM partners, and collaborate directly with product and frontend engineers. Fully remote within EU timezones, async-friendly culture, strong engineering ownership, and comprehensive test automation."
+    },
+    {
+      "id": "gig-stripe-hubspot-sync-002",
+      "title": "Freelance Developer: Build Python Stripe-to-HubSpot Sync & Reporting Script",
+      "organization": "Acme B2B SaaS (Contract Client)",
+      "opportunity_type": "freelance_gig",
+      "compensation": "$2,500 fixed price (or $75/hr T&M, ~30 hours)",
+      "location": "Remote / Async (EU/US overlap)",
+      "engagement_model": "Freelance fixed-scope gig (2-week delivery)",
+      "apply_url": "https://example.com/gigs/stripe-hubspot-sync-proposal",
+      "requirements": [
+        "Python 3.11+ with clean error handling, logging, and pytest unit tests",
+        "Hands-on experience with Stripe webhooks/API and HubSpot REST API",
+        "Deliverable packaged in Docker with clear README and .env configuration",
+        "Ability to start within 1 week and deliver within 2 weeks"
+      ],
+      "opportunity_description": "We need an experienced freelance Python engineer for a scoped 2-week coding gig. Deliverable: a small FastAPI webhook service + nightly reconciliation script that listens to Stripe subscription/invoice events, updates corresponding company and deal properties in HubSpot via REST API, handles rate limits and idempotency cleanly using PostgreSQL, and ships with a Dockerfile, pytest suite, and concise handoff documentation. Potential follow-up contract work if delivery goes smoothly."
+    },
+    {
+      "id": "swe-embedded-firmware-003",
+      "title": "Software Engineer — Automotive Embedded Firmware",
+      "organization": "DriveCore Hardware",
+      "opportunity_type": "software_engineer",
+      "compensation": "25,000 PLN/month",
+      "location": "Onsite Munich",
+      "engagement_model": "Full-time Onsite",
+      "apply_url": "https://example.com/careers/embedded-firmware",
+      "requirements": [
+        "5+ years bare-metal C/C++ and AUTOSAR firmware development",
+        "ISO 26262 functional safety certification experience",
+        "Daily onsite lab work in Munich with CAN bus oscilloscopes"
+      ],
+      "opportunity_description": "Notice how the title says 'Software Engineer', which is why title-only filtering is inadequate: this role requires 5+ years of bare-metal C/C++ embedded microcontroller firmware, AUTOSAR, CAN/LIN diagnostics, ISO 26262 safety compliance, and 100% onsite hardware lab attendance in Munich."
+    }
+  ]
+}

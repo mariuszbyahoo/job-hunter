@@ -1,0 +1,91 @@
+"""Core contracts and configuration models for autonomous opportunity discovery."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Protocol
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+from src.models import CandidateContext, Opportunity
+
+DEFAULT_MAX_RESULTS = 15
+DEFAULT_PER_PROVIDER_LIMIT = 15
+DEFAULT_PROVIDERS: tuple[str, ...] = (
+    "remotive",
+    "arbeitnow",
+    "weworkremotely",
+    "web_search",
+)
+
+_TRACKING_QUERY_PREFIXES: tuple[str, ...] = ("utm_", "ref", "fbclid", "gclid", "mc_")
+
+
+class OpportunityProvider(Protocol):
+    """Contract implemented by all autonomous web job/gig discovery providers.
+
+    Providers return normalized ``Opportunity`` items with full descriptions and
+    should never reject listings by title alone.
+    """
+
+    @property
+    def provider_name(self) -> str:
+        """Unique human-readable identifier for logging and CLI selection."""
+
+    def discover(
+        self,
+        candidate_context: CandidateContext,
+        *,
+        limit: int = DEFAULT_PER_PROVIDER_LIMIT,
+    ) -> list[Opportunity]:
+        """Fetch candidate-relevant opportunities from this web source."""
+
+
+@dataclass(frozen=True)
+class DiscoveryConfig:
+    """Settings controlling which autonomous providers run and how results are bounded."""
+
+    enabled_providers: tuple[str, ...] = DEFAULT_PROVIDERS
+    max_results: int = DEFAULT_MAX_RESULTS
+    per_provider_limit: int = DEFAULT_PER_PROVIDER_LIMIT
+    ignore_seen: bool = False
+    extra_rss_feeds: tuple[str, ...] = ()
+    custom_queries: tuple[str, ...] = ()
+    tavily_api_key: str = ""
+    http_timeout_seconds: float = 15.0
+
+    def __post_init__(self) -> None:
+        if self.max_results < 1:
+            raise ValueError(f"max_results must be at least 1, got {self.max_results}.")
+        if self.per_provider_limit < 1:
+            raise ValueError(
+                f"per_provider_limit must be at least 1, got {self.per_provider_limit}."
+            )
+
+
+@dataclass(frozen=True)
+class DiscoveryResult:
+    """Outcome of a multi-provider autonomous discovery run."""
+
+    opportunities: list[Opportunity] = field(default_factory=list)
+    provider_counts: dict[str, int] = field(default_factory=dict)
+    provider_errors: dict[str, str] = field(default_factory=dict)
+    duplicate_count: int = 0
+    skipped_seen_count: int = 0
+
+
+def normalize_opportunity_url(raw_url: str) -> str:
+    """Normalize a listing URL for reliable cross-provider deduplication."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    parts = urlsplit(cleaned)
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    path = parts.path.rstrip("/") or "/"
+    filtered_query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=False)
+        if not k.lower().startswith(_TRACKING_QUERY_PREFIXES)
+    ]
+    query = urlencode(sorted(filtered_query))
+    return urlunsplit((scheme, netloc, path, query, ""))

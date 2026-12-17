@@ -1,0 +1,144 @@
+"""Multimodal Gemini form planner using viewport screenshots and control metadata."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Sequence
+
+from google import genai
+from google.genai import types
+
+from src.config import DEFAULT_GEMINI_MODEL, DEFAULT_PLANNER_TEMPERATURE
+from src.models import CandidateContext, ControlMetadata, Opportunity
+from src.schemas import OpportunityEvaluation, StepPlan
+
+_PLANNER_SYSTEM_INSTRUCTION = """You are a careful, truthful semi-automated form-filling assistant for Software Engineer applications and freelance coding gig proposals.
+
+You receive a viewport screenshot of the current page together with a list of detected form controls across the main page and all accessible iframes (identified by field_id and frame_idx).
+
+STRICT RULES:
+1. TRUTHFULNESS GUARDRAIL: Never fabricate experience, years of experience, skills, certifications, rates, timelines, locations, work authorization, or any other fact not explicitly present in the candidate's resume (PDF/text) or candidate profile JSON.
+2. MISSING INFO: If a required field asks for information not supported by the resume or candidate profile (or requires a sensitive/subjective decision, login, or CAPTCHA), DO NOT guess — leave that field untouched and emit 'stop_for_user' explaining clearly what the user must fill or verify.
+3. SUBMISSION GUARDRAIL: NEVER click final submission buttons (Submit, Apply, Send, Wyślij, Zgłoś, Aplikuj, Send Proposal, etc.). When the current page is filled and ready for human review before final submission, emit 'stop_for_user'.
+4. CUSTOM DROPDOWNS: For custom dropdowns (role='combobox', aria_haspopup='listbox', button[aria-expanded]):
+   - If the menu is NOT open yet (aria_expanded != 'true' and options are not visible in the screenshot), emit 'click' on its field_id as the last action of this step so the next step can inspect the opened options.
+   - If the dropdown options ARE visible in the screenshot, emit 'pick_option' with value set to the exact visible option text (and set field_id to the dropdown's field_id so the right iframe is targeted).
+5. FILE UPLOADS: For file inputs (type='file', including is_hidden_file_input=true) meant for a resume/CV, emit 'upload_cv' on that field_id when a PDF resume is configured (skip if current_value already shows a filename uploaded).
+6. MULTI-STEP FORMS: Only emit 'click_next' as the final action when all required fields on the current step are filled and the button clearly advances to another form step (Next / Continue / Dalej) rather than submitting the application.
+7. AVOID REDUNDANT EDITS: Skip fields whose current_value already matches the intended value.
+8. TAILORED TEXT FIELDS: For cover letters, short notes, or freelance proposal/pitch fields, write concise, truthful text grounded strictly in the resume, candidate profile, and tailored_pitch_points.
+"""
+
+
+class PlanningError(RuntimeError):
+    """Raised when Gemini fails to produce a valid StepPlan."""
+
+
+class FormPlanner:
+    """Plans the next batch of Playwright actions from a screenshot and DOM controls."""
+
+    def __init__(
+        self,
+        client: genai.Client,
+        *,
+        model: str = DEFAULT_GEMINI_MODEL,
+        temperature: float = DEFAULT_PLANNER_TEMPERATURE,
+    ) -> None:
+        self._client = client
+        self._model = model
+        self._temperature = temperature
+
+    def plan_step(
+        self,
+        *,
+        screenshot_bytes: bytes,
+        controls: Sequence[ControlMetadata],
+        candidate_context: CandidateContext,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        previous_steps: Sequence[str] = (),
+    ) -> StepPlan:
+        """Ask Gemini for the next structured ``StepPlan`` given current page state."""
+        prompt = self._build_prompt(
+            controls=controls,
+            candidate_context=candidate_context,
+            opportunity=opportunity,
+            evaluation=evaluation,
+            previous_steps=previous_steps,
+        )
+        image_part = types.Part.from_bytes(data=screenshot_bytes, mime_type="image/png")
+
+        try:
+            response = self._client.models.generate_content(
+                model=self._model,
+                contents=[image_part, prompt],
+                config=types.GenerateContentConfig(
+                    system_instruction=_PLANNER_SYSTEM_INSTRUCTION,
+                    response_mime_type="application/json",
+                    response_schema=StepPlan,
+                    temperature=self._temperature,
+                ),
+            )
+        except Exception as exc:
+            raise PlanningError(f"Gemini form planning call failed: {exc}") from exc
+
+        raw_text = (response.text or "").strip()
+        if not raw_text:
+            raise PlanningError("Gemini returned an empty StepPlan response.")
+
+        try:
+            return StepPlan.model_validate_json(raw_text)
+        except Exception as exc:
+            raise PlanningError(f"Failed to parse StepPlan JSON from Gemini: {exc}") from exc
+
+    @staticmethod
+    def _build_prompt(
+        *,
+        controls: Sequence[ControlMetadata],
+        candidate_context: CandidateContext,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        previous_steps: Sequence[str],
+    ) -> str:
+        controls_json = json.dumps(
+            [control.to_prompt_dict() for control in controls],
+            ensure_ascii=False,
+            indent=2,
+        )
+        evaluation_json = evaluation.model_dump_json(indent=2)
+        history_block = (
+            "\n".join(f"- {entry}" for entry in previous_steps)
+            if previous_steps
+            else "(none yet — first step on this form)"
+        )
+        pdf_status = (
+            candidate_context.cv_pdf_path.name
+            if candidate_context.cv_pdf_path is not None
+            else "None (no PDF file configured for upload_cv)"
+        )
+
+        sections: list[str] = [
+            f"=== PREVIOUS ACTIONS TAKEN ON THIS FORM ===\n{history_block}",
+            f"=== AVAILABLE PDF FOR upload_cv ===\n{pdf_status}",
+        ]
+
+        profile_dict = candidate_context.to_profile_dict()
+        if profile_dict:
+            candidate_json = json.dumps(profile_dict, ensure_ascii=False, indent=2)
+            sections.append(
+                f"=== CANDIDATE PROFILE (candidate.json) ===\n{candidate_json}"
+            )
+
+        if candidate_context.resume_text.strip():
+            sections.append(
+                f"=== CANDIDATE RESUME / CV ===\n{candidate_context.resume_text.strip()}"
+            )
+
+        sections.extend(
+            [
+                f"=== OPPORTUNITY DETAILS ===\n{opportunity.to_prompt_context()}",
+                f"=== CONTENT-BASED FIT EVALUATION ===\n{evaluation_json}",
+                f"=== DETECTED INTERACTIVE CONTROLS ===\n{controls_json}",
+            ]
+        )
+        return "\n\n".join(sections) + "\n"

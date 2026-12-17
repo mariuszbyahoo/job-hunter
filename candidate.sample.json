@@ -1,0 +1,64 @@
+{
+  "full_name": "Your Full Name",
+  "email": "you@example.com",
+  "phone": "+1 555 000 0000",
+  "location": "Remote (EU / Global)",
+  "timezone": "UTC+1",
+  "work_authorization": "Eligible for B2B contract or employment",
+  "notice_period": "Available within 2 weeks",
+  "salary_expectation": "Competitive (market rate)",
+  "linkedin": "https://www.linkedin.com/in/your-handle",
+  "github": "https://github.com/your-handle",
+  "portfolio": "https://your-portfolio.example.com",
+  "languages": [
+    "English (Fluent)"
+  ],
+  "work_modes": [
+    "Remote"
+  ],
+  "freelance": {
+    "hourly_rate": "70 - 90 USD/hr",
+    "daily_rate": "550 - 700 USD/day",
+    "min_project_budget": "1,000 USD",
+    "availability": "Available within 1 week",
+    "weekly_hours": "15 - 40 hours/week",
+    "engagement_types": [
+      "Fixed-price scoped milestone",
+      "Time & materials (hourly/daily)",
+      "Short-term contract / retainer"
+    ],
+    "preferred_stack": [
+      "Python",
+      "TypeScript",
+      "FastAPI",
+      "React",
+      "PostgreSQL",
+      "Docker"
+    ],
+    "services_offered": [
+      "Backend API development & third-party integrations",
+      "Automation scripts, data pipelines, and web scraping",
+      "Full-stack feature delivery and bug fixing"
+    ],
+    "billing_entity": "B2B invoice",
+    "portfolio_highlights": [
+      "Built event-driven webhook ingestion pipeline with idempotent retries and automated tests",
+      "Delivered end-to-end Playwright automation workflow reducing manual ops overhead"
+    ]
+  },
+  "discovery": {
+    "enabled_providers": [
+      "remotive",
+      "arbeitnow",
+      "weworkremotely",
+      "web_search"
+    ],
+    "extra_rss_feeds": [],
+    "custom_queries": [],
+    "max_results": 15
+  },
+  "extra_answers": {
+    "requires_visa_sponsorship": "No",
+    "willing_to_relocate": "No, remote preferred"
+  }
+}

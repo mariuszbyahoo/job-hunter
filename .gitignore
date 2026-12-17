@@ -1,0 +1,25 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Persistent local caches & Playwright session profile
+.cache/
+pw_chrome_profile/
+
+# Local personal candidate data, resumes & runtime artifacts
+candidate.json
+*.pdf
+cv.txt
+*.log
+.DS_Store

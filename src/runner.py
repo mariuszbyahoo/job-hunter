@@ -1,0 +1,301 @@
+"""High-level orchestration for opportunity evaluation and human-in-the-loop form filling."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+
+from playwright.sync_api import sync_playwright
+
+from src.browser.dom_inspector import DomInspector
+from src.browser.form_executor import FormExecutor
+from src.browser.form_planner import FormPlanner
+from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
+from src.discovery.store import SeenOpportunityStore
+from src.evaluator import OpportunityEvaluator, passes_application_gate
+from src.models import CandidateContext, Opportunity
+from src.notifier import Notifier
+from src.schemas import FormAction, OpportunityEvaluation
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class OpportunityRunSummary:
+    """Result of processing a single opportunity."""
+
+    opportunity: Opportunity
+    evaluation: OpportunityEvaluation
+    browser_launched: bool
+    stop_reason: str
+    executed_actions: tuple[str, ...] = ()
+
+
+class ApplicationRunner:
+    """Coordinates content-based evaluation, Playwright form assistance, and handoff."""
+
+    def __init__(
+        self,
+        *,
+        config: AppConfig,
+        evaluator: OpportunityEvaluator,
+        planner: FormPlanner,
+        inspector: DomInspector,
+        executor: FormExecutor,
+        notifier: Notifier,
+        seen_store: SeenOpportunityStore | None = None,
+        input_fn: Callable[[str], str] = input,
+    ) -> None:
+        self._config = config
+        self._evaluator = evaluator
+        self._planner = planner
+        self._inspector = inspector
+        self._executor = executor
+        self._notifier = notifier
+        self._seen_store = seen_store
+        self._input_fn = input_fn
+
+    def run_all(
+        self,
+        opportunities: Sequence[Opportunity],
+        *,
+        candidate_context: CandidateContext,
+    ) -> list[OpportunityRunSummary]:
+        """Evaluate and (when eligible) assist with applications for each opportunity."""
+        summaries: list[OpportunityRunSummary] = []
+        total = len(opportunities)
+
+        for idx, opportunity in enumerate(opportunities, start=1):
+            print(f"\n{'=' * 72}")
+            print(f"[{idx}/{total}] {opportunity.title} — {opportunity.organization}")
+            print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
+            print(f"{'=' * 72}")
+
+            summary = self.run_single(
+                opportunity=opportunity,
+                candidate_context=candidate_context,
+            )
+            summaries.append(summary)
+
+        return summaries
+
+    def run_single(
+        self,
+        *,
+        opportunity: Opportunity,
+        candidate_context: CandidateContext,
+    ) -> OpportunityRunSummary:
+        """Evaluate one opportunity and launch the browser form assistant if it passes the gate."""
+        evaluation = self._evaluator.evaluate(
+            opportunity=opportunity,
+            candidate_context=candidate_context,
+            min_score=self._config.min_score,
+        )
+        passed_gate = passes_application_gate(evaluation, self._config.min_score)
+        if self._seen_store is not None:
+            # Persist after evaluation succeeds so interrupted runs do not drop un-evaluated items.
+            self._seen_store.mark_seen(
+                opportunity,
+                fit_score=evaluation.fit_score,
+                decision="pass" if passed_gate else "reject",
+            )
+        _print_evaluation_report(evaluation, min_score=self._config.min_score)
+
+        if not passed_gate:
+            reason = (
+                f"Skipped browser launch (fit_score={evaluation.fit_score}, "
+                f"should_apply={evaluation.should_apply}, min_score={self._config.min_score})."
+            )
+            print(f"\n[SKIPPED] {reason}")
+            return OpportunityRunSummary(
+                opportunity=opportunity,
+                evaluation=evaluation,
+                browser_launched=False,
+                stop_reason=reason,
+            )
+
+        if self._config.evaluate_only:
+            reason = "Evaluate-only mode enabled; browser launch skipped."
+            print(f"\n[EVALUATE-ONLY] Qualified ({evaluation.fit_score}/100). {reason}")
+            return OpportunityRunSummary(
+                opportunity=opportunity,
+                evaluation=evaluation,
+                browser_launched=False,
+                stop_reason=reason,
+            )
+
+        stop_reason, executed_actions = self._run_browser_session(
+            opportunity=opportunity,
+            evaluation=evaluation,
+            candidate_context=candidate_context,
+        )
+        return OpportunityRunSummary(
+            opportunity=opportunity,
+            evaluation=evaluation,
+            browser_launched=True,
+            stop_reason=stop_reason,
+            executed_actions=tuple(executed_actions),
+        )
+
+    def _run_browser_session(
+        self,
+        *,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        candidate_context: CandidateContext,
+    ) -> tuple[str, list[str]]:
+        self._config.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
+        all_executed_actions: list[str] = []
+        step_history: list[str] = []
+        last_action_signature: tuple[tuple[str | None, str, str | None], ...] | None = None
+        stop_reason = f"Reached max_steps ({self._config.max_steps}); ready for manual review."
+
+        with sync_playwright() as playwright:
+            context = playwright.chromium.launch_persistent_context(
+                user_data_dir=str(self._config.chrome_profile_dir.resolve()),
+                headless=self._config.headless,
+            )
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                print(f"\nOpening application URL in Chromium: {opportunity.apply_url}")
+                page.goto(opportunity.apply_url, wait_until="domcontentloaded")
+                page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
+
+                for step_num in range(1, self._config.max_steps + 1):
+                    controls, frame_map = self._inspector.collect_controls(page)
+                    if not controls:
+                        stop_reason = (
+                            "No interactive form controls detected on page or accessible iframes "
+                            "(login wall, CAPTCHA, or manual Apply click may be needed)."
+                        )
+                        print(f"\n--- Step {step_num}: {stop_reason} ---")
+                        break
+
+                    screenshot_bytes = page.screenshot(full_page=False, type="png")
+                    plan = self._planner.plan_step(
+                        screenshot_bytes=screenshot_bytes,
+                        controls=controls,
+                        candidate_context=candidate_context,
+                        opportunity=opportunity,
+                        evaluation=evaluation,
+                        previous_steps=step_history,
+                    )
+                    print(f"\n--- Step {step_num}/{self._config.max_steps}: {plan.status_message} ---")
+                    for action in plan.actions:
+                        print(
+                            f"  [{action.action}] field={action.field_id} "
+                            f"value={action.value!r} -> {action.reasoning}"
+                        )
+
+                    signature = _action_signature(plan.actions)
+                    if signature and signature == last_action_signature:
+                        stop_reason = (
+                            "Planner proposed the exact same actions twice in a row; "
+                            "stopping to avoid a loop."
+                        )
+                        logger.info(stop_reason)
+                        break
+                    last_action_signature = signature
+
+                    result = self._executor.execute(
+                        page=page,
+                        frame_map=frame_map,
+                        controls=controls,
+                        actions=plan.actions,
+                        cv_pdf_path=candidate_context.cv_pdf_path,
+                        status_message=plan.status_message,
+                    )
+                    all_executed_actions.extend(result.executed_actions)
+                    if result.executed_actions:
+                        step_history.append(
+                            f"Step {step_num}: {', '.join(result.executed_actions)}"
+                        )
+
+                    if result.should_stop:
+                        stop_reason = result.reason
+                        break
+
+                self._handoff_to_user(
+                    opportunity=opportunity,
+                    evaluation=evaluation,
+                    candidate_context=candidate_context,
+                    stop_reason=stop_reason,
+                    executed_actions=all_executed_actions,
+                )
+            finally:
+                context.close()
+
+        return stop_reason, all_executed_actions
+
+    def _handoff_to_user(
+        self,
+        *,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        candidate_context: CandidateContext,
+        stop_reason: str,
+        executed_actions: Sequence[str],
+    ) -> None:
+        notification_title = f"Job Hunter Ready ({evaluation.fit_score}/100)"
+        notification_body = (
+            f"{opportunity.title} at {opportunity.organization}. "
+            "Review filled fields & resume, then submit manually."
+        )
+        self._notifier.notify(notification_title, notification_body)
+
+        pdf_label = (
+            candidate_context.cv_pdf_path.name
+            if candidate_context.cv_pdf_path is not None
+            else "none configured"
+        )
+        print(f"\n{'-' * 72}")
+        print("[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]")
+        print(f"Opportunity : {opportunity.title} ({opportunity.organization})")
+        print(f"Type / Score: {evaluation.opportunity_type} | {evaluation.fit_score}/100")
+        print(f"Resume PDF  : {pdf_label}")
+        print(f"Stop Reason : {stop_reason}")
+        if executed_actions:
+            print(f"Actions Run : {', '.join(executed_actions)}")
+        if evaluation.missing_or_unclear:
+            print("Verify / Missing:")
+            for item in evaluation.missing_or_unclear:
+                print(f"  - {item}")
+        if evaluation.tailored_pitch_points:
+            print("Tailored Pitch Points (for notes / cover letter / proposal):")
+            for point in evaluation.tailored_pitch_points:
+                print(f"  - {point}")
+        print(f"{'-' * 72}")
+
+        try:
+            self._input_fn(
+                "Review the form (including any iframes, dropdowns, and attached resume PDF), "
+                "click Submit manually if satisfied, then press ENTER to close the browser... "
+            )
+        except EOFError:
+            logger.info("stdin closed; proceeding to close browser.")
+
+
+def _action_signature(
+    actions: Sequence[FormAction],
+) -> tuple[tuple[str | None, str, str | None], ...]:
+    return tuple((act.field_id, act.action, act.value) for act in actions)
+
+
+def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: int) -> None:
+    gate_label = (
+        "PASS" if passes_application_gate(evaluation, min_score) else "REJECT"
+    )
+    print(
+        f"Evaluation  : {evaluation.fit_score}/100 ({gate_label}, min={min_score}) | "
+        f"type={evaluation.opportunity_type} | should_apply={evaluation.should_apply}"
+    )
+    print(f"Summary     : {evaluation.summary}")
+    if evaluation.matched_skills:
+        print(f"Matched     : {', '.join(evaluation.matched_skills)}")
+    if evaluation.missing_or_unclear:
+        print(f"Missing/Ask : {', '.join(evaluation.missing_or_unclear)}")
+    if evaluation.tailored_pitch_points:
+        print("Pitch Points:")
+        for point in evaluation.tailored_pitch_points:
+            print(f"  - {point}")

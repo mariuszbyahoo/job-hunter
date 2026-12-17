@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 import urllib.request
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ logger = logging.getLogger(__name__)
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 ALLOWED_SEARCH_ENGINES: tuple[str, ...] = ("google", "brave", "duckduckgo")
+DEFAULT_SEARCH_QUERY_DELAY_SECONDS = 1.5
 _USER_AGENT = "job-hunter/1.0 (+https://localhost)"
 
 _AD_REDIRECT_HOSTS: tuple[str, ...] = (
@@ -282,12 +284,16 @@ class WebSearchProvider:
         custom_queries: tuple[str, ...] = (),
         max_queries: int = 6,
         timeout_seconds: float = 15.0,
+        query_delay_seconds: float = DEFAULT_SEARCH_QUERY_DELAY_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
         search_backend: SearchBackend | None = None,
     ) -> None:
         self._tavily_api_key = tavily_api_key.strip()
         self._custom_queries = custom_queries
         self._max_queries = max_queries
         self._timeout_seconds = timeout_seconds
+        self._query_delay_seconds = max(0.0, query_delay_seconds)
+        self._sleep_fn = sleep_fn
         self._search_backend = search_backend
 
     @property
@@ -316,9 +322,11 @@ class WebSearchProvider:
         failed_queries = 0
         filtered_noisy = 0
 
-        for search_query in queries:
+        for query_idx, search_query in enumerate(queries):
             if len(opportunities) >= limit:
                 break
+            if query_idx > 0 and self._query_delay_seconds > 0:
+                self._sleep_fn(self._query_delay_seconds)
             try:
                 hits = backend(search_query.query, raw_fetch_limit, self._timeout_seconds)
             except Exception as exc:

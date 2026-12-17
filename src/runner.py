@@ -16,6 +16,7 @@ from src.discovery.store import SeenOpportunityStore
 from src.evaluator import EvaluationError, OpportunityEvaluator, passes_application_gate
 from src.models import CandidateContext, Opportunity
 from src.notifier import Notifier
+from src.prefilter import OpportunityPreFilter
 from src.schemas import FormAction, OpportunityEvaluation
 
 logger = logging.getLogger(__name__)
@@ -42,6 +43,7 @@ class RunStats:
     failed: int
     unprocessed: int
     stop_reason: str
+    prefiltered: int = 0
 
 
 class ApplicationRunner:
@@ -57,6 +59,7 @@ class ApplicationRunner:
         executor: FormExecutor,
         notifier: Notifier,
         seen_store: SeenOpportunityStore | None = None,
+        prefilter: OpportunityPreFilter | None = None,
         input_fn: Callable[[str], str] = input,
     ) -> None:
         self._config = config
@@ -66,6 +69,7 @@ class ApplicationRunner:
         self._executor = executor
         self._notifier = notifier
         self._seen_store = seen_store
+        self._prefilter = prefilter
         self._input_fn = input_fn
         self._last_run_stats: RunStats | None = None
 
@@ -89,7 +93,9 @@ class ApplicationRunner:
         qualified = 0
         rejected = 0
         failed = 0
+        prefiltered = 0
         attempts = 0
+        consumed = 0
         stop_reason = "Exhausted all available opportunities."
 
         for idx, opportunity in enumerate(opportunities, start=1):
@@ -102,6 +108,29 @@ class ApplicationRunner:
             if attempts >= max_evaluations:
                 stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
                 break
+
+            consumed += 1
+            if self._prefilter is not None:
+                decision = self._prefilter.evaluate(opportunity)
+                if not decision.allowed:
+                    prefiltered += 1
+                    logger.info(
+                        "Pre-filtered '%s' (%s): %s",
+                        opportunity.title,
+                        opportunity.id,
+                        decision.reason,
+                    )
+                    print(
+                        f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
+                        f"(reason={decision.reason})"
+                    )
+                    if self._seen_store is not None:
+                        self._seen_store.mark_seen(
+                            opportunity,
+                            fit_score=None,
+                            decision=f"prefilter_{decision.category or 'skip'}",
+                        )
+                    continue
 
             print(f"\n{'=' * 72}")
             print(
@@ -151,8 +180,9 @@ class ApplicationRunner:
             qualified=qualified,
             rejected=rejected,
             failed=failed,
-            unprocessed=max(0, total - attempts),
+            unprocessed=max(0, total - consumed),
             stop_reason=stop_reason,
+            prefiltered=prefiltered,
         )
         self._last_run_stats = stats
         _print_run_summary(stats)
@@ -381,11 +411,12 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r evaluated=%d qualified=%d rejected=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r evaluated=%d qualified=%d rejected=%d prefiltered=%d failed=%d unprocessed=%d",
         stats.stop_reason,
         stats.evaluated,
         stats.qualified,
         stats.rejected,
+        stats.prefiltered,
         stats.failed,
         stats.unprocessed,
     )
@@ -395,6 +426,7 @@ def _print_run_summary(stats: RunStats) -> None:
     print(
         f"Evaluated   : {stats.evaluated} "
         f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
-        f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
+        f"Pre-filtered: {stats.prefiltered} | Errors: {stats.failed} | "
+        f"Unprocessed: {stats.unprocessed})"
     )
     print(f"{'=' * 72}")

@@ -22,6 +22,7 @@ from src.discovery.store import SeenOpportunityStore
 from src.evaluator import OpportunityEvaluator
 from src.models import CandidateContext, Opportunity, OpportunityTypeHint
 from src.notifier import MacOSNotifier
+from src.prefilter import OpportunityPreFilter, PreFilterConfig
 from src.runner import ApplicationRunner
 from src.sources import (
     CompositeOpportunitySource,
@@ -194,6 +195,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Gemini model name (default: gemini-3.5-flash-lite).",
     )
     runtime_group.add_argument(
+        "--min-request-interval",
+        type=float,
+        default=None,
+        help=(
+            "Minimum seconds between consecutive Gemini evaluation calls to stay under "
+            "free-tier RPM limits (default: 4.5)."
+        ),
+    )
+    runtime_group.add_argument(
         "--evaluate-only",
         action="store_true",
         help="Evaluate opportunities and print structured reports without launching Chromium.",
@@ -336,6 +346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             target_matches=args.target_matches,
             max_evaluations=args.max_evaluations,
             max_results=args.max_results,
+            min_request_interval_seconds=args.min_request_interval,
             cv_text_path=args.cv_text,
             cv_pdf_path=args.cv_pdf,
             candidate_path=args.candidate_json,
@@ -430,14 +441,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         client = genai.Client(api_key=config.gemini_api_key)
+        prefilter = (
+            OpportunityPreFilter(PreFilterConfig.from_candidate_context(candidate_context))
+            if use_autonomous_discovery
+            else None
+        )
         runner = ApplicationRunner(
             config=config,
-            evaluator=OpportunityEvaluator(client, model=config.gemini_model),
+            evaluator=OpportunityEvaluator(
+                client,
+                model=config.gemini_model,
+                min_request_interval_seconds=config.min_request_interval_seconds,
+            ),
             planner=FormPlanner(client, model=config.gemini_model),
             inspector=DomInspector(),
             executor=FormExecutor(),
             notifier=MacOSNotifier(),
             seen_store=seen_store,
+            prefilter=prefilter,
         )
         runner.run_all(opportunities, candidate_context=candidate_context)
         return 0

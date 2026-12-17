@@ -12,6 +12,7 @@ DEFAULT_MAX_STEPS = 8
 DEFAULT_TARGET_MATCHES = 10
 DEFAULT_MAX_EVALUATIONS = 50
 DEFAULT_MAX_RESULTS = 50
+DEFAULT_MIN_REQUEST_INTERVAL_SECONDS = 4.5
 DEFAULT_EVALUATION_TEMPERATURE = 0.15
 DEFAULT_PLANNER_TEMPERATURE = 0.15
 
@@ -50,6 +51,7 @@ class AppConfig:
     target_matches: int = DEFAULT_TARGET_MATCHES
     max_evaluations: int = DEFAULT_MAX_EVALUATIONS
     max_results: int = DEFAULT_MAX_RESULTS
+    min_request_interval_seconds: float = DEFAULT_MIN_REQUEST_INTERVAL_SECONDS
     cv_text_path: Path | None = DEFAULT_CV_TEXT_PATH
     cv_pdf_path: Path | None = None
     candidate_path: Path | None = DEFAULT_CANDIDATE_PATH
@@ -85,6 +87,11 @@ class AppConfig:
             raise ConfigurationError(
                 f"max_results must be at least 1, got {self.max_results}."
             )
+        if self.min_request_interval_seconds < 0:
+            raise ConfigurationError(
+                "min_request_interval_seconds must be >= 0, "
+                f"got {self.min_request_interval_seconds}."
+            )
 
     @classmethod
     def from_env(
@@ -96,6 +103,7 @@ class AppConfig:
         target_matches: int | None = None,
         max_evaluations: int | None = None,
         max_results: int | None = None,
+        min_request_interval_seconds: float | None = None,
         cv_text_path: Path | None = None,
         cv_pdf_path: Path | None = None,
         candidate_path: Path | None = None,
@@ -141,6 +149,14 @@ class AppConfig:
                 "MAX_EVALUATIONS",
                 resolved_max_results,
             )
+        resolved_min_interval = (
+            min_request_interval_seconds
+            if min_request_interval_seconds is not None
+            else _parse_float_env(
+                "MIN_REQUEST_INTERVAL_SECONDS",
+                DEFAULT_MIN_REQUEST_INTERVAL_SECONDS,
+            )
+        )
         resolved_model = (
             gemini_model or os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
         )
@@ -163,6 +179,7 @@ class AppConfig:
             target_matches=resolved_target_matches,
             max_evaluations=resolved_max_evaluations,
             max_results=resolved_max_results,
+            min_request_interval_seconds=resolved_min_interval,
             cv_text_path=cv_text_path if cv_text_path is not None else env_cv_text,
             cv_pdf_path=cv_pdf_path if cv_pdf_path is not None else env_cv_pdf,
             candidate_path=candidate_path if candidate_path is not None else env_candidate,
@@ -190,6 +207,18 @@ def _parse_int_env(name: str, default: int) -> int:
     except ValueError as exc:
         raise ConfigurationError(
             f"Environment variable {name} must be an integer, got {raw!r}."
+        ) from exc
+
+
+def _parse_float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Environment variable {name} must be a number, got {raw!r}."
         ) from exc
 
 

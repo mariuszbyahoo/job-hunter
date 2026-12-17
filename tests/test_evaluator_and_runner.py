@@ -11,8 +11,14 @@ from unittest import mock
 
 from src.config import AppConfig
 from src.discovery.store import SeenOpportunityStore
-from src.evaluator import EvaluationError, OpportunityEvaluator, is_transient_api_error
+from src.evaluator import (
+    EvaluationError,
+    OpportunityEvaluator,
+    extract_retry_delay_seconds,
+    is_transient_api_error,
+)
 from src.models import CandidateContext, ControlMetadata, Opportunity, StepExecutionResult
+from src.prefilter import OpportunityPreFilter, PreFilterConfig
 from src.runner import ApplicationRunner
 from src.schemas import FormAction, OpportunityEvaluation, StepPlan
 
@@ -160,6 +166,121 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
 
         self.assertEqual(client.models.call_count, 1)
         self.assertEqual(sleeps, [])
+
+    def test_respects_server_retry_delay_on_429_and_paces_consecutive_requests(self) -> None:
+        self.assertAlmostEqual(
+            extract_retry_delay_seconds(
+                RuntimeError("429 RESOURCE_EXHAUSTED. Please retry in 48.163284s.")
+            )
+            or 0.0,
+            48.163284,
+            places=3,
+        )
+        self.assertAlmostEqual(
+            extract_retry_delay_seconds(
+                RuntimeError("{'retryDelay': '52s', 'status': 'RESOURCE_EXHAUSTED'}")
+            )
+            or 0.0,
+            52.0,
+            places=1,
+        )
+        self.assertIsNone(extract_retry_delay_seconds(RuntimeError("503 UNAVAILABLE")))
+
+        # Fake monotonic clock advances whenever sleep_fn is called.
+        now = [100.0]
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            now[0] += seconds
+
+        client = _StubClient(
+            [
+                RuntimeError("429 RESOURCE_EXHAUSTED: {'retryDelay': '48s'}"),
+                _valid_eval_json(score=81),
+                _valid_eval_json(score=76),
+            ]
+        )
+        evaluator = OpportunityEvaluator(
+            client,  # type: ignore[arg-type]
+            max_attempts=3,
+            base_backoff_seconds=1.5,
+            min_request_interval_seconds=4.5,
+            max_retry_delay_seconds=60.0,
+            clock_fn=lambda: now[0],
+            sleep_fn=fake_sleep,
+        )
+        ctx = CandidateContext(profile=None, resume_text="Python engineer.")
+
+        res1 = evaluator.evaluate(
+            _make_opportunity("opp_1", "https://example.com/1"),
+            candidate_context=ctx,
+            min_score=70,
+        )
+        # Immediate second call (clock only advanced by 1.0s) must pace by remaining 3.5s.
+        now[0] += 1.0
+        res2 = evaluator.evaluate(
+            _make_opportunity("opp_2", "https://example.com/2"),
+            candidate_context=ctx,
+            min_score=70,
+        )
+
+        self.assertEqual(res1.fit_score, 81)
+        self.assertEqual(res2.fit_score, 76)
+        self.assertEqual(len(sleeps), 2)
+        # First sleep honored 48s retryDelay (+ buffer), NOT 1.5s backoff!
+        self.assertGreaterEqual(sleeps[0], 48.0)
+        self.assertLessEqual(sleeps[0], 60.0)
+        # Second sleep enforced remaining min_request_interval (4.5 - 1.0 = 3.5s).
+        self.assertAlmostEqual(sleeps[1], 3.5, places=2)
+
+    def test_runner_prefilter_skips_irrelevant_items_without_calling_evaluator(self) -> None:
+        german_opp = _make_opportunity("opp_de", "https://example.com/de", "Backend Dev (m/w/d)")
+        pm_opp = _make_opportunity("opp_pm", "https://example.com/pm", "Senior Product Manager")
+        good_opp = _make_opportunity("opp_good", "https://example.com/good", "Senior Python Engineer")
+
+        eval_map: dict[str, OpportunityEvaluation | Exception] = {
+            "opp_de": AssertionError("German role should be pre-filtered before Gemini"),
+            "opp_pm": AssertionError("Product Manager should be pre-filtered before Gemini"),
+            "opp_good": OpportunityEvaluation(
+                fit_score=86,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Great fit.",
+            ),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            config = AppConfig(
+                gemini_api_key="test-key",
+                target_matches=5,
+                max_evaluations=2,
+                evaluate_only=True,
+            )
+            runner = ApplicationRunner(
+                config=config,
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=None,  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                seen_store=store,
+                prefilter=OpportunityPreFilter(PreFilterConfig()),
+            )
+            summaries = runner.run_all(
+                [german_opp, pm_opp, good_opp],
+                candidate_context=CandidateContext(profile=None, resume_text="Python"),
+            )
+
+            self.assertEqual([s.opportunity.id for s in summaries], ["opp_good"])
+            assert runner.last_run_stats is not None
+            self.assertEqual(runner.last_run_stats.prefiltered, 2)
+            self.assertEqual(runner.last_run_stats.evaluated, 1)
+            self.assertEqual(runner.last_run_stats.qualified, 1)
+            # Pre-filtered items are persisted as seen so they aren't re-fetched repeatedly.
+            self.assertTrue(store.is_seen(german_opp))
+            self.assertTrue(store.is_seen(pm_opp))
 
     def test_runner_continues_after_evaluation_error_without_marking_failed_item_seen(
         self,

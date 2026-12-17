@@ -44,6 +44,8 @@ class TestAppConfig(unittest.TestCase):
             AppConfig(gemini_api_key="test-key", target_matches=0)
         with self.assertRaises(ConfigurationError):
             AppConfig(gemini_api_key="test-key", max_evaluations=0)
+        with self.assertRaises(ConfigurationError):
+            AppConfig(gemini_api_key="test-key", min_request_interval_seconds=-0.5)
 
     def test_from_env_parses_env_file_and_validates_integers(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

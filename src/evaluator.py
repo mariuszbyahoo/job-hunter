@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 
 from google import genai
 from google.genai import types
 
-from src.config import DEFAULT_EVALUATION_TEMPERATURE, DEFAULT_GEMINI_MODEL
+from src.config import (
+    DEFAULT_EVALUATION_TEMPERATURE,
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_MIN_REQUEST_INTERVAL_SECONDS,
+)
 from src.models import CandidateContext, Opportunity
 from src.schemas import OpportunityEvaluation
 
@@ -18,6 +23,8 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_EVALUATION_MAX_ATTEMPTS = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 1.5
+DEFAULT_MAX_RETRY_DELAY_SECONDS = 65.0
+RETRY_DELAY_BUFFER_SECONDS = 1.5
 
 _TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
@@ -34,6 +41,13 @@ _TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
     "timed out",
     "timeout",
     "connection reset",
+)
+
+# Matches Gemini API retry hints such as "Please retry in 48.163284s" or "'retryDelay': '52s'".
+_RETRY_DELAY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"retry\s+in\s+(\d+(?:\.\d+)?)s", flags=re.IGNORECASE),
+    re.compile(r"['\"]?retryDelay['\"]?\s*[:=]\s*['\"]?(\d+(?:\.\d+)?)s['\"]?", flags=re.IGNORECASE),
+    re.compile(r"retry[-_\s]?after\s*[:=]\s*(\d+(?:\.\d+)?)", flags=re.IGNORECASE),
 )
 
 _EVALUATOR_SYSTEM_INSTRUCTION = """You are a rigorous technical recruiter and freelance scope advisor evaluating whether a candidate should pursue an opportunity.
@@ -64,8 +78,23 @@ def is_transient_api_error(exc: Exception) -> bool:
     return any(marker in message for marker in _TRANSIENT_ERROR_MARKERS)
 
 
+def extract_retry_delay_seconds(exc: Exception) -> float | None:
+    """Parse a server-requested retry delay (in seconds) from a 429 API error message."""
+    message = str(exc)
+    for pattern in _RETRY_DELAY_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            try:
+                delay = float(match.group(1))
+                if delay >= 0:
+                    return delay
+            except ValueError:
+                continue
+    return None
+
+
 class OpportunityEvaluator:
-    """Evaluates full opportunity descriptions against merged candidate resume and profile."""
+    """Evaluates full opportunity descriptions with request pacing and transient retries."""
 
     def __init__(
         self,
@@ -75,16 +104,27 @@ class OpportunityEvaluator:
         temperature: float = DEFAULT_EVALUATION_TEMPERATURE,
         max_attempts: int = DEFAULT_EVALUATION_MAX_ATTEMPTS,
         base_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        min_request_interval_seconds: float = DEFAULT_MIN_REQUEST_INTERVAL_SECONDS,
+        max_retry_delay_seconds: float = DEFAULT_MAX_RETRY_DELAY_SECONDS,
+        clock_fn: Callable[[], float] = time.monotonic,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         if max_attempts < 1:
             raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
+        if min_request_interval_seconds < 0:
+            raise ValueError(
+                f"min_request_interval_seconds must be >= 0, got {min_request_interval_seconds}."
+            )
         self._client = client
         self._model = model
         self._temperature = temperature
         self._max_attempts = max_attempts
         self._base_backoff_seconds = base_backoff_seconds
+        self._min_request_interval_seconds = min_request_interval_seconds
+        self._max_retry_delay_seconds = max_retry_delay_seconds
+        self._clock_fn = clock_fn
         self._sleep_fn = sleep_fn
+        self._last_request_at: float | None = None
 
     def evaluate(
         self,
@@ -93,7 +133,7 @@ class OpportunityEvaluator:
         candidate_context: CandidateContext,
         min_score: int,
     ) -> OpportunityEvaluation:
-        """Evaluate an opportunity's full description with retries on transient API errors."""
+        """Evaluate an opportunity's full description with pacing and retries."""
         prompt = self._build_prompt(
             opportunity=opportunity,
             candidate_context=candidate_context,
@@ -119,11 +159,30 @@ class OpportunityEvaluator:
             return evaluation.model_copy(update={"should_apply": False})
         return evaluation
 
+    def _pace_before_request(self) -> None:
+        """Enforce a minimum interval between consecutive Gemini calls (e.g. < 15 RPM)."""
+        if self._last_request_at is None or self._min_request_interval_seconds <= 0:
+            return
+        elapsed = self._clock_fn() - self._last_request_at
+        remaining = self._min_request_interval_seconds - elapsed
+        if remaining > 0:
+            logger.debug("Pacing Gemini request: sleeping %.2fs to stay under RPM limit.", remaining)
+            self._sleep_fn(remaining)
+
+    def _compute_retry_delay(self, exc: Exception, attempt: int) -> float:
+        server_delay = extract_retry_delay_seconds(exc)
+        if server_delay is not None:
+            return min(server_delay + RETRY_DELAY_BUFFER_SECONDS, self._max_retry_delay_seconds)
+        exponential = self._base_backoff_seconds * (2 ** (attempt - 1))
+        return min(exponential, self._max_retry_delay_seconds)
+
     def _generate_with_retry(self, *, opportunity_id: str, prompt: str):
+        self._pace_before_request()
+
         last_exc: Exception | None = None
         for attempt in range(1, self._max_attempts + 1):
             try:
-                return self._client.models.generate_content(
+                response = self._client.models.generate_content(
                     model=self._model,
                     contents=prompt,
                     config=types.GenerateContentConfig(
@@ -133,7 +192,10 @@ class OpportunityEvaluator:
                         temperature=self._temperature,
                     ),
                 )
+                self._last_request_at = self._clock_fn()
+                return response
             except Exception as exc:
+                self._last_request_at = self._clock_fn()
                 last_exc = exc
                 should_retry = (
                     attempt < self._max_attempts and is_transient_api_error(exc)
@@ -141,7 +203,7 @@ class OpportunityEvaluator:
                 if not should_retry:
                     break
 
-                delay_seconds = self._base_backoff_seconds * (2 ** (attempt - 1))
+                delay_seconds = self._compute_retry_delay(exc, attempt)
                 logger.warning(
                     "Transient Gemini API error for '%s' (attempt %d/%d); retrying in %.1fs: %s",
                     opportunity_id,

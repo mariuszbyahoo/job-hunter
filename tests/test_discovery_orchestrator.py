@@ -266,7 +266,11 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
                 )
             ][:max_res]
 
-        provider = WebSearchProvider(search_backend=fake_backend, max_queries=3)
+        provider = WebSearchProvider(
+            search_backend=fake_backend,
+            max_queries=3,
+            query_delay_seconds=0,
+        )
         items = provider.discover(ctx, limit=5)
 
         self.assertGreaterEqual(len(items), 1)
@@ -515,6 +519,32 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
 
         self.assertEqual(len(hits), 1)
         self.assertEqual(attempted_backends, ["brave,duckduckgo", "brave", "duckduckgo"])
+
+    def test_web_search_provider_paces_consecutive_queries(self) -> None:
+        ctx = _sample_context()
+        sleeps: list[float] = []
+
+        def fake_backend(query: str, max_res: int, _timeout: float) -> list[RawSearchHit]:
+            del max_res
+            return [
+                RawSearchHit(
+                    title=f"Hit {query[:10]}",
+                    url=f"https://boards.greenhouse.io/co/jobs/{abs(hash(query)) % 10000}",
+                    snippet="Remote Python & Stripe contract role.",
+                )
+            ]
+
+        provider = WebSearchProvider(
+            search_backend=fake_backend,
+            max_queries=3,
+            query_delay_seconds=1.5,
+            sleep_fn=sleeps.append,
+        )
+        items = provider.discover(ctx, limit=6)
+
+        self.assertEqual(len(items), 3)
+        # 3 queries => 2 inter-query pacing sleeps of 1.5s each.
+        self.assertEqual(sleeps, [1.5, 1.5])
 
 
 if __name__ == "__main__":

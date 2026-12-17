@@ -1,0 +1,150 @@
+"""Detects expired, removed, or 404/410 job-listing pages before calling FormPlanner."""
+
+from __future__ import annotations
+
+import html
+import re
+import unicodedata
+
+DEAD_HTTP_STATUS_CODES: frozenset[int] = frozenset({404, 410})
+
+_EXPIRED_ENGLISH_PHRASES: tuple[str, ...] = (
+    "page not found",
+    "this page doesn't exist",
+    "this page does not exist",
+    "job not found",
+    "no longer listed",
+    "no longer available",
+    "no longer accepting applications",
+    "position has been filled",
+    "job has expired",
+    "listing has expired",
+    "role has been closed",
+    "job is no longer active",
+    "position is closed",
+)
+
+# Normalized ASCII forms (Polish diacritics and 'ł' are folded by normalize_page_text).
+_EXPIRED_POLISH_PHRASES: tuple[str, ...] = (
+    "nie znaleziono strony",
+    "strona nie istnieje",
+    "ogloszenie wygaslo",
+    "oferta wygasla",
+    "oferta nieaktualna",
+    "rekrutacja zakonczona",
+    "nie jest juz dostepne",
+    "nie jest juz dostepna",
+)
+
+_ALL_EXPIRED_PHRASES: tuple[str, ...] = (
+    _EXPIRED_ENGLISH_PHRASES + _EXPIRED_POLISH_PHRASES
+)
+
+_STANDALONE_404_RE = re.compile(r"(?:^|\b)404(?:\b|$)")
+_HEADING_404_HTML_RE = re.compile(r"<h[12]\b[^>]*>\s*(?:error\s+)?404\s*</h[12]>", re.IGNORECASE)
+_BODY_404_NOT_FOUND_RE = re.compile(
+    r"\b(?:404\s+(?:not\s+found|page\s+not\s+found)|(?:error|blad)\s+404)\b"
+)
+_SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def normalize_page_text(text: str) -> str:
+    """Fold Unicode diacritics (including Polish ł), typographic quotes, case, and whitespace."""
+    lowered = (
+        text.replace("’", "'")
+        .replace("‘", "'")
+        .replace("ł", "l")
+        .replace("Ł", "l")
+        .lower()
+    )
+    decomposed = unicodedata.normalize("NFKD", lowered)
+    ascii_folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(ascii_folded.split())
+
+
+def extract_visible_body_text(page: object) -> str:
+    """Read visible body text from a Playwright page, falling back to stripped HTML."""
+    locator_fn = getattr(page, "locator", None)
+    if callable(locator_fn):
+        try:
+            body_loc = locator_fn("body")
+            inner_text_fn = getattr(body_loc, "inner_text", None)
+            if callable(inner_text_fn):
+                raw_text = str(inner_text_fn() or "")
+                if raw_text.strip():
+                    return raw_text
+        except Exception:
+            pass
+
+    content_fn = getattr(page, "content", None)
+    if callable(content_fn):
+        try:
+            raw_html = str(content_fn() or "")
+        except Exception:
+            return ""
+        stripped = _SCRIPT_STYLE_RE.sub(" ", raw_html)
+        stripped = _HTML_TAG_RE.sub(" ", stripped)
+        return html.unescape(stripped)
+
+    return ""
+
+
+def _read_raw_html(page: object) -> str:
+    content_fn = getattr(page, "content", None)
+    if callable(content_fn):
+        try:
+            return str(content_fn() or "")
+        except Exception:
+            return ""
+    return ""
+
+
+def detect_expired_or_missing_listing(
+    page: object,
+    *,
+    response: object | None = None,
+) -> str | None:
+    """Return a concise reason if ``page``/``response`` indicates a dead, 404/410, or expired job.
+
+    Returns ``None`` for normal active job listings while avoiding false positives on
+    engineering job descriptions that merely mention HTTP 404 status codes.
+    """
+    status_code = getattr(response, "status", None) if response is not None else None
+    if isinstance(status_code, int) and status_code in DEAD_HTTP_STATUS_CODES:
+        detail = "page not found" if status_code == 404 else "listing removed/gone"
+        return f"HTTP {status_code} ({detail})"
+
+    title_raw = ""
+    title_fn = getattr(page, "title", None)
+    if callable(title_fn):
+        try:
+            title_raw = str(title_fn() or "")
+        except Exception:
+            title_raw = ""
+
+    body_raw = extract_visible_body_text(page)
+    norm_title = normalize_page_text(title_raw)
+    norm_body = normalize_page_text(body_raw)
+    combined = f"{norm_title} {norm_body}".strip()
+
+    for phrase in _ALL_EXPIRED_PHRASES:
+        if phrase in combined:
+            return f"expired/not-found page text matched {phrase!r}"
+
+    # Match standalone '404' only in page title, explicit <h1>/<h2> heading, explicit
+    # 'error 404' / '404 not found' phrasing, or at the start of a short error body.
+    if norm_title and _STANDALONE_404_RE.search(norm_title):
+        return f"standalone 404 detected in page title ({title_raw.strip()!r})"
+
+    raw_html = _read_raw_html(page)
+    if raw_html and _HEADING_404_HTML_RE.search(raw_html):
+        return "standalone 404 heading detected on page"
+
+    if norm_body and _BODY_404_NOT_FOUND_RE.search(norm_body):
+        return "explicit 404 error wording detected on page"
+
+    if norm_body and len(norm_body) <= 400 and re.match(r"^404(?:\b|$)", norm_body):
+        return "short 404 error page detected"
+
+    return None

@@ -13,6 +13,7 @@ from playwright.sync_api import sync_playwright
 from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
+from src.browser.page_status import detect_expired_or_missing_listing
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
 from src.discovery.base import normalize_opportunity_url
 from src.discovery.deduplicator import NearDuplicateDetector
@@ -51,6 +52,7 @@ class OpportunityRunSummary:
     browser_launched: bool
     stop_reason: str
     executed_actions: tuple[str, ...] = ()
+    needs_verification: bool = False
 
 
 @dataclass(frozen=True)
@@ -66,6 +68,7 @@ class RunStats:
     prefiltered: int = 0
     duplicates: int = 0
     rounds_run: int = 1
+    needs_verification: int = 0
 
 
 class ApplicationRunner:
@@ -118,6 +121,7 @@ class ApplicationRunner:
 
         qualified = 0
         rejected = 0
+        needs_verification = 0
         failed = 0
         prefiltered = 0
         duplicates = 0
@@ -258,7 +262,9 @@ class ApplicationRunner:
                             keep_browser_open=True,
                         )
                         summaries.append(summary)
-                        if passes_application_gate(summary.evaluation, self._config.min_score):
+                        if summary.needs_verification:
+                            needs_verification += 1
+                        elif passes_application_gate(summary.evaluation, self._config.min_score):
                             qualified += 1
                         else:
                             rejected += 1
@@ -308,7 +314,7 @@ class ApplicationRunner:
                 current_batch = next_batch
 
             stats = RunStats(
-                evaluated=qualified + rejected,
+                evaluated=qualified + rejected + needs_verification,
                 qualified=qualified,
                 rejected=rejected,
                 failed=failed,
@@ -317,6 +323,7 @@ class ApplicationRunner:
                 prefiltered=prefiltered,
                 duplicates=duplicates,
                 rounds_run=rounds_run,
+                needs_verification=needs_verification,
             )
             self._last_run_stats = stats
             _print_run_summary(stats)
@@ -381,7 +388,7 @@ class ApplicationRunner:
                 stop_reason=reason,
             )
 
-        stop_reason, executed_actions = self._run_browser_session(
+        stop_reason, executed_actions, needs_verification = self._run_browser_session(
             opportunity=opportunity,
             evaluation=evaluation,
             candidate_context=candidate_context,
@@ -393,6 +400,7 @@ class ApplicationRunner:
             browser_launched=True,
             stop_reason=stop_reason,
             executed_actions=tuple(executed_actions),
+            needs_verification=needs_verification,
         )
 
     def _ensure_browser_context(self) -> Any:
@@ -457,22 +465,36 @@ class ApplicationRunner:
         evaluation: OpportunityEvaluation,
         candidate_context: CandidateContext,
         keep_browser_open: bool = False,
-    ) -> tuple[str, list[str]]:
+    ) -> tuple[str, list[str], bool]:
         all_executed_actions: list[str] = []
         step_history: list[str] = []
         filled_fields_count = 0
         last_action_signature: tuple[tuple[str | None, str, str | None], ...] | None = None
         stop_reason = f"Reached max_steps ({self._config.max_steps}); ready for manual review."
         is_challenge = False
+        is_dead_listing = False
 
         context = self._ensure_browser_context()
         try:
             page = self._acquire_session_page(context)
             print(f"\nOpening application URL in Chrome: {opportunity.apply_url}")
-            page.goto(opportunity.apply_url, wait_until="domcontentloaded")
+            nav_response = page.goto(opportunity.apply_url, wait_until="domcontentloaded")
             page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
 
+            dead_reason = detect_expired_or_missing_listing(page, response=nav_response)
+            if dead_reason is not None:
+                is_dead_listing = True
+                stop_reason = self._record_dead_listing(
+                    opportunity=opportunity,
+                    evaluation=evaluation,
+                    page_url=getattr(page, "url", "") or opportunity.apply_url,
+                    dead_reason=dead_reason,
+                )
+
             for step_num in range(1, self._config.max_steps + 1):
+                if is_dead_listing:
+                    break
+
                 challenge_reason = detect_bot_challenge(page)
                 if challenge_reason is not None:
                     stop_reason = challenge_reason
@@ -546,14 +568,29 @@ class ApplicationRunner:
                     context_pages=context.pages,
                     previous_pages=pages_before,
                 )
+                navigated = False
                 if switched_page is not page:
                     page = switched_page
                     last_action_signature = None
+                    navigated = True
                     new_url = getattr(page, "url", "new tab")
                     logger.info("Switched active browser tab to %s", new_url)
                     print(f"  -> Switched active tab to: {new_url}")
                 elif getattr(page, "url", "") != url_before_step:
                     last_action_signature = None
+                    navigated = True
+
+                if navigated:
+                    post_nav_dead = detect_expired_or_missing_listing(page)
+                    if post_nav_dead is not None:
+                        is_dead_listing = True
+                        stop_reason = self._record_dead_listing(
+                            opportunity=opportunity,
+                            evaluation=evaluation,
+                            page_url=getattr(page, "url", "") or opportunity.apply_url,
+                            dead_reason=post_nav_dead,
+                        )
+                        break
 
                 if result.should_stop:
                     stop_reason = result.reason
@@ -567,13 +604,38 @@ class ApplicationRunner:
                 stop_reason=stop_reason,
                 executed_actions=all_executed_actions,
                 is_challenge=is_challenge,
+                is_dead_listing=is_dead_listing,
                 wait_for_user=not keep_browser_open,
             )
         finally:
             if not keep_browser_open:
                 self._close_shared_browser_context()
 
-        return stop_reason, all_executed_actions
+        return stop_reason, all_executed_actions, is_dead_listing
+
+    def _record_dead_listing(
+        self,
+        *,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        page_url: str,
+        dead_reason: str,
+    ) -> str:
+        """Persist ``decision='needs_verification'`` and log a concise dead-listing warning."""
+        if self._seen_store is not None:
+            self._seen_store.mark_seen(
+                opportunity,
+                fit_score=evaluation.fit_score,
+                decision="needs_verification",
+            )
+        logger.warning(
+            "Needs verification (expired/missing listing) '%s' (%s): %s",
+            opportunity.title,
+            page_url,
+            dead_reason,
+        )
+        print(f"\n[NEEDS VERIFICATION] {opportunity.title} — {page_url} (reason={dead_reason})")
+        return f"Expired or missing listing ({dead_reason}); marked as needs_verification."
 
     def _handoff_to_user(
         self,
@@ -584,9 +646,16 @@ class ApplicationRunner:
         stop_reason: str,
         executed_actions: Sequence[str],
         is_challenge: bool = False,
+        is_dead_listing: bool = False,
         wait_for_user: bool = True,
     ) -> None:
-        if is_challenge:
+        if is_dead_listing:
+            notification_title = f"Job Hunter: Needs Verification ({evaluation.fit_score}/100)"
+            notification_body = (
+                f"{opportunity.title} at {opportunity.organization} looks expired or 404. "
+                "Marked needs_verification; tab left open."
+            )
+        elif is_challenge:
             notification_title = f"Job Hunter: Cloudflare Check ({evaluation.fit_score}/100)"
             notification_body = (
                 f"{opportunity.title} at {opportunity.organization} requires manual verification. "
@@ -605,11 +674,12 @@ class ApplicationRunner:
             if candidate_context.cv_pdf_path is not None
             else "none configured"
         )
-        header = (
-            "[MANUAL VERIFICATION REQUIRED — CLOUDFLARE / BOT CHALLENGE]"
-            if is_challenge
-            else "[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]"
-        )
+        if is_dead_listing:
+            header = "[NEEDS VERIFICATION — EXPIRED OR 404 LISTING DETECTED]"
+        elif is_challenge:
+            header = "[MANUAL VERIFICATION REQUIRED — CLOUDFLARE / BOT CHALLENGE]"
+        else:
+            header = "[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]"
         print(f"\n{'-' * 72}")
         print(header)
         print(f"Opportunity : {opportunity.title} ({opportunity.organization})")
@@ -743,12 +813,13 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d prefiltered=%d duplicates=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d failed=%d unprocessed=%d",
         stats.stop_reason,
         stats.rounds_run,
         stats.evaluated,
         stats.qualified,
         stats.rejected,
+        stats.needs_verification,
         stats.prefiltered,
         stats.duplicates,
         stats.failed,
@@ -760,6 +831,7 @@ def _print_run_summary(stats: RunStats) -> None:
     print(
         f"Rounds / Eval: {stats.rounds_run} round(s) | Evaluated: {stats.evaluated} "
         f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
+        f"Needs Verification: {stats.needs_verification} | "
         f"Pre-filtered: {stats.prefiltered} | Duplicates: {stats.duplicates} | "
         f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
     )

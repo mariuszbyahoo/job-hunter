@@ -1,0 +1,496 @@
+"""Offline unit tests for expired/404 listing detection and runner/store handling."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from src.browser.page_status import detect_expired_or_missing_listing, normalize_page_text
+from src.config import AppConfig
+from src.discovery.store import SeenOpportunityStore
+from src.models import CandidateContext, ControlMetadata, Opportunity
+from src.runner import ApplicationRunner
+from src.schemas import FormAction, OpportunityEvaluation, StepPlan
+
+
+def _make_page(
+    *,
+    title: str = "",
+    body_text: str = "",
+    html: str = "",
+    url: str = "https://example.com/jobs/1",
+) -> object:
+    class _FakeBodyLocator:
+        def inner_text(self) -> str:
+            return body_text
+
+    class _FakePage:
+        def __init__(self) -> None:
+            self.url = url
+
+        def title(self) -> str:
+            return title
+
+        def content(self) -> str:
+            return html or f"<html><body>{body_text}</body></html>"
+
+        def locator(self, selector: str) -> _FakeBodyLocator:
+            assert selector == "body"
+            return _FakeBodyLocator()
+
+    return _FakePage()
+
+
+class TestDeadOrExpiredListingDetector(unittest.TestCase):
+    def test_detects_http_404_and_410_responses(self) -> None:
+        clean_page = _make_page(title="Jobs", body_text="Welcome")
+        for status_code in (404, 410):
+            with self.subTest(status_code=status_code):
+                reason = detect_expired_or_missing_listing(
+                    clean_page,
+                    response=SimpleNamespace(status=status_code),
+                )
+                self.assertIsNotNone(reason)
+                assert reason is not None
+                self.assertIn(str(status_code), reason)
+
+        # HTTP 200 on a clean page must not trigger.
+        self.assertIsNone(
+            detect_expired_or_missing_listing(
+                clean_page,
+                response=SimpleNamespace(status=200),
+            )
+        )
+
+    def test_detects_english_expired_and_startup_jobs_404_pages(self) -> None:
+        cases = [
+            (
+                "startup.jobs 404",
+                "404 | Startup Jobs",
+                "404\nThis page doesn't exist.\nThe job you are looking for is no longer listed.",
+                "<html><body><h1>404</h1><p>This page doesn't exist. It is no longer listed.</p></body></html>",
+            ),
+            ("page not found", "Page Not Found", "Sorry, page not found.", ""),
+            ("job not found", "Careers", "Job not found in our system.", ""),
+            ("no longer available", "Senior SWE", "This job is no longer available.", ""),
+            (
+                "no longer accepting",
+                "Backend Engineer",
+                "We are no longer accepting applications for this role.",
+                "",
+            ),
+            ("position filled", "Acme Jobs", "This position has been filled.", ""),
+            ("job expired", "Remote Jobs", "Sorry, this job has expired.", ""),
+            ("listing expired", "Board", "This listing has expired.", ""),
+            ("role closed", "Careers", "This role has been closed.", ""),
+            (
+                "standalone 404 heading",
+                "Startup Jobs",
+                "404\nOops, nothing here.",
+                "<html><body><h1>404</h1><p>Oops, nothing here.</p></body></html>",
+            ),
+        ]
+        for label, title, body, html in cases:
+            with self.subTest(case=label):
+                page = _make_page(title=title, body_text=body, html=html)
+                reason = detect_expired_or_missing_listing(page)
+                self.assertIsNotNone(reason, f"Expected dead listing detection for: {label}")
+
+    def test_detects_polish_expired_and_not_found_pages(self) -> None:
+        polish_cases = [
+            ("nie znaleziono strony", "Błąd 404", "Nie znaleziono strony o podanym adresie."),
+            ("strona nie istnieje", "Praca IT", "Przepraszamy, ta strona nie istnieje."),
+            ("ogloszenie wygaslo", "Oferta pracy", "To ogłoszenie wygasło wczoraj."),
+            ("oferta wygasla", "NoFluffJobs", "Wybrana oferta wygasła."),
+            ("oferta nieaktualna", "JustJoinIT", "Przepraszamy, oferta nieaktualna."),
+            ("rekrutacja zakonczona", "Kariera", "Rekrutacja zakończona — dziękujemy za udział."),
+            ("nie jest juz dostepne", "Pracuj.pl", "To ogłoszenie nie jest już dostępne."),
+        ]
+        for label, title, body in polish_cases:
+            with self.subTest(case=label):
+                page = _make_page(title=title, body_text=body)
+                reason = detect_expired_or_missing_listing(page)
+                self.assertIsNotNone(reason, f"Expected Polish dead listing detection for: {label}")
+
+    def test_avoids_false_positives_on_normal_job_descriptions(self) -> None:
+        normal_pages = [
+            _make_page(
+                title="Senior Backend Software Engineer — Northstar",
+                body_text=(
+                    "Design resilient REST APIs and handle HTTP 404 and 500 status codes cleanly. "
+                    "Salary range: 40400 PLN/month or $9,000 USD/month. "
+                    "Office located at Building 404, Tech Park (fully remote)."
+                ),
+            ),
+            _make_page(
+                title="Full-Stack Engineer (.NET / React)",
+                body_text=(
+                    "Build scalable SaaS applications, implement custom 404 error handling pages, "
+                    "and mentor junior engineers. Apply now to join our distributed team!"
+                ),
+            ),
+            _make_page(
+                title="Solutions Architect — Global Remote",
+                body_text=(
+                    "Partner with enterprise customers across EMEA. Experience with OAuth 2.0, "
+                    "PostgreSQL, Docker, and cloud architecture required."
+                ),
+            ),
+        ]
+        for idx, page in enumerate(normal_pages):
+            with self.subTest(idx=idx):
+                self.assertIsNone(
+                    detect_expired_or_missing_listing(
+                        page,
+                        response=SimpleNamespace(status=200),
+                    )
+                )
+
+    def test_normalize_page_text_folds_polish_diacritics_and_apostrophes(self) -> None:
+        self.assertEqual(
+            normalize_page_text("  Ogłoszenie wygasło — This page doesn’t exist  "),
+            "ogloszenie wygaslo — this page doesn't exist",
+        )
+
+
+class TestRunnerNeedsVerificationFlow(unittest.TestCase):
+    def test_runner_marks_404_listing_needs_verification_skips_planner_and_continues_batch(
+        self,
+    ) -> None:
+        opp_dead = Opportunity(
+            id="opp_dead",
+            title="Expired Startup Role",
+            organization="GhostStartup",
+            apply_url="https://startup.jobs/expired-role-123",
+            opportunity_description="Python / .NET role.",
+            source_name="web_search",
+        )
+        opp_live = Opportunity(
+            id="opp_live",
+            title="Live Backend Engineer",
+            organization="Northstar",
+            apply_url="https://ats.northstar.example.com/apply/456",
+            opportunity_description="Python / .NET role.",
+            source_name="remotive",
+        )
+
+        eval_map = {
+            "opp_dead": OpportunityEvaluation(
+                fit_score=84,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Good match on description.",
+            ),
+            "opp_live": OpportunityEvaluation(
+                fit_score=90,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Strong live match.",
+            ),
+        }
+
+        class _FakeEvaluator:
+            def evaluate(self, opportunity, **_kw):
+                return eval_map[opportunity.id]
+
+        class _TabPage:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.url = ""
+                self.closed = False
+
+            def goto(self, url: str, wait_until: str = "domcontentloaded"):
+                del wait_until
+                self.url = url
+                if "startup.jobs" in url:
+                    return SimpleNamespace(status=404)
+                return SimpleNamespace(status=200)
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                if "startup.jobs" in self.url:
+                    return "404 — Startup Jobs"
+                return "Apply — Northstar"
+
+            def content(self) -> str:
+                if "startup.jobs" in self.url:
+                    return "<html><body><h1>404</h1><p>This page doesn't exist. No longer listed.</p></body></html>"
+                return "<html><body><form><input name='email' /></form></body></html>"
+
+            def locator(self, selector: str):
+                del selector
+                text = (
+                    "404 This page doesn't exist. No longer listed."
+                    if "startup.jobs" in self.url
+                    else "Apply for Live Backend Engineer"
+                )
+                return SimpleNamespace(inner_text=lambda: text)
+
+            def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                del full_page, type
+                return b"png"
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _SharedCtx:
+            def __init__(self) -> None:
+                self.pages: list[_TabPage] = [_TabPage(0)]
+                self.new_page_calls = 0
+                self.closed = False
+
+            def new_page(self) -> _TabPage:
+                self.new_page_calls += 1
+                p = _TabPage(len(self.pages))
+                self.pages.append(p)
+                return p
+
+            def close(self) -> None:
+                self.closed = True
+
+        shared_ctx = _SharedCtx()
+
+        class _PWCM:
+            def __enter__(self):
+                return SimpleNamespace(
+                    chromium=SimpleNamespace(
+                        launch_persistent_context=lambda **_kw: shared_ctx
+                    )
+                )
+
+            def __exit__(self, *_a):
+                return False
+
+        planner_calls: list[str] = []
+        notifications: list[tuple[str, str]] = []
+        input_prompts: list[str] = []
+
+        class _RecNotifier:
+            def notify(self, title: str, message: str) -> bool:
+                notifications.append((title, message))
+                return True
+
+        control = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url="https://ats.northstar.example.com/apply/456",
+            tag="input",
+            role="",
+            control_type="text",
+            name="email",
+            element_id="email",
+            label="Email",
+            placeholder="",
+            required=True,
+            current_value="",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = SeenOpportunityStore(tmp_path / "seen.db")
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=tmp_path / "chrome",
+                    evaluate_only=False,
+                    target_matches=5,
+                    max_evaluations=10,
+                ),
+                evaluator=_FakeEvaluator(),  # type: ignore[arg-type]
+                planner=SimpleNamespace(
+                    plan_step=lambda **kw: (
+                        planner_calls.append(kw["opportunity"].id)
+                        or StepPlan(
+                            actions=[FormAction(action="stop_for_user", reasoning="Ready")],
+                            status_message="Ready",
+                        )
+                    )
+                ),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda p: ([control], {0: p})),  # type: ignore[arg-type]
+                executor=SimpleNamespace(
+                    execute=lambda **_kw: SimpleNamespace(
+                        should_stop=True,
+                        reason="Ready",
+                        executed_actions=(),
+                        guardrail_triggered=False,
+                        filled_fields_delta=0,
+                    )
+                ),  # type: ignore[arg-type]
+                notifier=_RecNotifier(),
+                seen_store=store,
+                input_fn=lambda prompt: (input_prompts.append(prompt) or ""),
+            )
+
+            with mock.patch("src.runner.sync_playwright", return_value=_PWCM()):
+                summaries = runner.run_all(
+                    [opp_dead, opp_live],
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+            self.assertEqual(len(summaries), 2)
+            self.assertTrue(summaries[0].needs_verification)
+            self.assertFalse(summaries[1].needs_verification)
+            # FormPlanner must NEVER be called for the dead/404 page.
+            self.assertEqual(planner_calls, ["opp_live"])
+            # Persisted in SQLite as decision='needs_verification' (and seen for future runs).
+            self.assertTrue(store.is_seen(opp_dead))
+            self.assertEqual(store.get_decision(opp_dead), "needs_verification")
+            self.assertEqual(store.get_decision(opp_live), "pass")
+            # Stats count needs_verification accurately and do not count dead pages as qualified.
+            assert runner.last_run_stats is not None
+            self.assertEqual(runner.last_run_stats.needs_verification, 1)
+            self.assertEqual(runner.last_run_stats.qualified, 1)
+            self.assertEqual(runner.last_run_stats.evaluated, 2)
+            # Both notified, second opened in new tab, single final input() prompt.
+            self.assertEqual(len(notifications), 2)
+            self.assertEqual(shared_ctx.new_page_calls, 1)
+            self.assertEqual(len(input_prompts), 1)
+            self.assertTrue(shared_ctx.closed)
+
+    def test_runner_detects_expired_listing_after_navigation_into_new_tab(self) -> None:
+        opp = Opportunity(
+            id="opp_nav_dead",
+            title="Platform Engineer",
+            organization="BoardCorp",
+            apply_url="https://board.example.com/jobs/777",
+            opportunity_description="Build cloud APIs.",
+            source_name="web_search",
+        )
+        passing_eval = OpportunityEvaluation(
+            fit_score=85,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Good fit.",
+        )
+
+        class _Page:
+            def __init__(self, url: str, title_text: str, body_text: str) -> None:
+                self.url = url
+                self._title = title_text
+                self._body = body_text
+
+            def goto(self, url: str, wait_until: str = "domcontentloaded"):
+                del wait_until
+                self.url = url
+                return SimpleNamespace(status=200)
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                return self._title
+
+            def content(self) -> str:
+                return f"<html><body>{self._body}</body></html>"
+
+            def locator(self, _selector: str):
+                return SimpleNamespace(inner_text=lambda: self._body)
+
+            def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                del full_page, type
+                return b"png"
+
+        landing_page = _Page(
+            "https://board.example.com/jobs/777",
+            "Platform Engineer — BoardCorp",
+            "Apply on company site",
+        )
+        expired_ats_tab = _Page(
+            "https://ats.boardcorp.example.com/jobs/777",
+            "Oferta pracy",
+            "Przepraszamy, ogłoszenie wygasło.",
+        )
+        pages = [landing_page]
+        fake_ctx = SimpleNamespace(
+            pages=pages,
+            new_page=lambda: landing_page,
+            close=lambda: None,
+        )
+
+        class _PWCM:
+            def __enter__(self):
+                return SimpleNamespace(
+                    chromium=SimpleNamespace(
+                        launch_persistent_context=lambda **_kw: fake_ctx
+                    )
+                )
+
+            def __exit__(self, *_a):
+                return False
+
+        planner_steps = {"count": 0}
+
+        def _plan_step(**_kw):
+            planner_steps["count"] += 1
+            return StepPlan(
+                actions=[FormAction(field_id="f_0", action="click", reasoning="Open ATS")],
+                status_message="Clicking Apply on company site",
+            )
+
+        class _OpeningExecutor:
+            active_page = None
+
+            def execute(self, **_kw):
+                pages.append(expired_ats_tab)
+                self.active_page = expired_ats_tab
+                return SimpleNamespace(
+                    should_stop=False,
+                    reason="Switched to new tab",
+                    executed_actions=("click(f_0)",),
+                    guardrail_triggered=False,
+                    filled_fields_delta=0,
+                )
+
+        apply_ctrl = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url=landing_page.url,
+            tag="a",
+            role="",
+            control_type="link",
+            name="",
+            element_id="",
+            label="Apply on company site",
+            placeholder="",
+            required=False,
+            current_value="Apply on company site",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = SeenOpportunityStore(tmp_path / "seen.db")
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=tmp_path / "chrome",
+                    evaluate_only=False,
+                    max_steps=4,
+                ),
+                evaluator=SimpleNamespace(evaluate=lambda **_kw: passing_eval),  # type: ignore[arg-type]
+                planner=SimpleNamespace(plan_step=_plan_step),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda p: ([apply_ctrl], {0: p})),  # type: ignore[arg-type]
+                executor=_OpeningExecutor(),  # type: ignore[arg-type]
+                notifier=SimpleNamespace(notify=lambda _t, _m: True),  # type: ignore[arg-type]
+                seen_store=store,
+                input_fn=lambda _p: "",
+            )
+
+            with mock.patch("src.runner.sync_playwright", return_value=_PWCM()):
+                summary = runner.run_single(
+                    opportunity=opp,
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+            self.assertTrue(summary.needs_verification)
+            # Planner ran only once on the landing page, NOT on the expired ATS tab!
+            self.assertEqual(planner_steps["count"], 1)
+            self.assertEqual(store.get_decision(opp), "needs_verification")
+
+
+if __name__ == "__main__":
+    unittest.main()

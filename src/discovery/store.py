@@ -128,6 +128,20 @@ class SeenOpportunityStore:
             for row in rows
         ]
 
+    def get_decision(self, opportunity: Opportunity) -> str | None:
+        """Return the last recorded decision string for ``opportunity``, or ``None`` if unseen."""
+        normalized_url = normalize_opportunity_url(opportunity.apply_url)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT last_decision FROM seen_opportunities
+                WHERE canonical_key = ? OR normalized_url = ? OR opportunity_id = ?
+                LIMIT 1
+                """,
+                (normalized_url, normalized_url, opportunity.id),
+            ).fetchone()
+            return str(row[0]) if row and row[0] is not None else None
+
     def mark_seen(
         self,
         opportunity: Opportunity,
@@ -135,7 +149,7 @@ class SeenOpportunityStore:
         fit_score: int | None = None,
         decision: str = "",
     ) -> None:
-        """Insert or update an opportunity record (pass, reject, prefiltered, or duplicate)."""
+        """Insert or update a record (pass, reject, prefiltered, duplicate, or needs_verification)."""
         now = datetime.now(timezone.utc).isoformat()
         normalized_url = normalize_opportunity_url(opportunity.apply_url)
         canonical_key = normalized_url or opportunity.id

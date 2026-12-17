@@ -117,12 +117,25 @@ _ONSITE_HYBRID_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b\d+\s+days?(?:/|\s+(?:per|a)\s+)week\s+in\b"),
 )
 
+# High-leverage IT/software-adjacent roles explicitly permitted when allow_non_coding_it_roles=True.
+_IT_ADJACENT_ALLOWLIST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\b(?:solutions?|sales|pre-?sales|customer|field|integration)\s+engineer\b"),
+    re.compile(r"\b(?:solutions?|cloud|enterprise|security)\s+architect\b"),
+    re.compile(r"\b(?:forward\s+deployed|implementation)\s+engineer\b"),
+    re.compile(r"\b(?:developer\s+advocate|developer\s+relations|devrel)\b"),
+    re.compile(r"\b(?:technical|platform|api|devtools|developer\s+tools|ai)\s+product\s+manager\b"),
+    re.compile(r"\btechnical\s+account\s+manager\b"),
+    re.compile(r"\b(?:appsec|application\s+security|oauth|security)\s+(?:consultant|engineer|specialist)\b"),
+    re.compile(r"\bai\s+(?:solutions?|enablement|implementation)\s+engineer\b"),
+)
+
 _NON_CODING_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Product Manager", re.compile(r"\bproduct\s+manager\b")),
     ("Product Owner", re.compile(r"\bproduct\s+owner\b")),
     ("Project/Program Manager", re.compile(r"\b(?:project|program)\s+manager\b")),
     ("Scrum Master / Agile Coach", re.compile(r"\b(?:scrum\s+master|agile\s+coach)\b")),
-    ("Mechanical/Hardware Engineer", re.compile(r"\b(?:mechanical|electrical|civil|chemical|structural|manufacturing)\s+engineer\b")),
+    ("Mechanical/Hardware Engineer", re.compile(r"\b(?:mechanical|electrical|civil|chemical|structural|manufacturing|hardware)\s+engineer\b")),
+    ("Physical Technician / Trades", re.compile(r"\b(?:field\s+technician|hvac\s+technician|maintenance\s+technician|lab\s+technician|service\s+technician|electrician|plumber)\b")),
     ("Management/Strategy Consultant", re.compile(r"\b(?:management|strategy)\s+consultant\b")),
     ("People Operations / HR", re.compile(r"\b(?:people\s+operations|human\s+resources|hr\s+manager|talent\s+acquisition|recruiter)\b")),
     ("Customer Success / Support", re.compile(r"\b(?:customer\s+success|customer\s+support|customer\s+service)\b")),
@@ -130,7 +143,7 @@ _NON_CODING_ROLE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("PLM / Business / Financial Analyst", re.compile(r"\b(?:plm|business|financial|operations)\s+analyst\b")),
     ("Engineering Manager / Director / VP", re.compile(r"\b(?:engineering\s+manager|director\s+of\s+engineering|vp\s+of\s+engineering|head\s+of\s+engineering)\b")),
     ("Field CTO / CTO", re.compile(r"\b(?:field\s+cto|chief\s+technology\s+officer)\b")),
-    ("Marketing / Content / Design / Legal", re.compile(r"\b(?:marketing\s+manager|content\s+writer|copywriter|graphic\s+designer|product\s+designer|ux\s+designer|legal\s+counsel|accountant)\b")),
+    ("Marketing / Content / Design / Legal / Accounting", re.compile(r"\b(?:marketing\s+manager|content\s+writer|copywriter|graphic\s+designer|product\s+designer|ux\s+designer|legal\s+counsel|paralegal|accountant|accounting\s+manager)\b")),
 )
 
 
@@ -142,6 +155,7 @@ class PreFilterConfig:
     allowed_onsite_locations: tuple[str, ...] = DEFAULT_ALLOWED_ONSITE_LOCATIONS
     allow_remote_eu: bool = True
     allow_us_only: bool = False
+    allow_non_coding_it_roles: bool = True
 
     @classmethod
     def from_candidate_context(cls, candidate_context: CandidateContext) -> PreFilterConfig:
@@ -169,6 +183,7 @@ class PreFilterConfig:
             allowed_onsite_locations=onsite_locations or DEFAULT_ALLOWED_ONSITE_LOCATIONS,
             allow_remote_eu=allow_remote_eu,
             allow_us_only=allow_us_only,
+            allow_non_coding_it_roles=profile.allow_non_coding_it_roles,
         )
 
 
@@ -201,6 +216,11 @@ class OpportunityPreFilter:
 
     def _check_non_coding_role(self, opportunity: Opportunity) -> PreFilterDecision:
         title_norm = normalize_text(opportunity.title)
+        if self._config.allow_non_coding_it_roles and any(
+            pattern.search(title_norm) for pattern in _IT_ADJACENT_ALLOWLIST_PATTERNS
+        ):
+            return PreFilterDecision(allowed=True)
+
         for label, pattern in _NON_CODING_ROLE_PATTERNS:
             if pattern.search(title_norm):
                 return PreFilterDecision(

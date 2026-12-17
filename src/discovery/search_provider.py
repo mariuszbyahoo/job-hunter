@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 ALLOWED_SEARCH_ENGINES: tuple[str, ...] = ("google", "brave", "duckduckgo")
-DEFAULT_SEARCH_QUERY_DELAY_SECONDS = 1.5
+DEFAULT_SEARCH_QUERY_DELAY_SECONDS = 3.5
 _USER_AGENT = "job-hunter/1.0 (+https://localhost)"
 
 _AD_REDIRECT_HOSTS: tuple[str, ...] = (

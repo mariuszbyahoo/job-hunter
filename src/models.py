@@ -106,6 +106,9 @@ class CandidateProfile:
     portfolio: str = ""
     languages: tuple[str, ...] = ()
     work_modes: tuple[str, ...] = ()
+    target_role_families: tuple[str, ...] = ()
+    role_priorities: tuple[str, ...] = ()
+    allow_non_coding_it_roles: bool = True
     freelance: FreelancePreferences = field(default_factory=FreelancePreferences)
     discovery: DiscoveryPreferences = field(default_factory=DiscoveryPreferences)
     extra_answers: dict[str, str] = field(default_factory=dict)
@@ -182,6 +185,17 @@ class CandidateProfile:
             portfolio=str(raw.get("portfolio", "")).strip(),
             languages=tuple(str(x) for x in raw.get("languages", ())),
             work_modes=tuple(str(x) for x in raw.get("work_modes", ())),
+            target_role_families=tuple(
+                str(x).strip()
+                for x in raw.get("target_role_families", ())
+                if str(x).strip()
+            ),
+            role_priorities=tuple(
+                str(x).strip()
+                for x in raw.get("role_priorities", ())
+                if str(x).strip()
+            ),
+            allow_non_coding_it_roles=bool(raw.get("allow_non_coding_it_roles", True)),
             freelance=freelance,
             discovery=discovery,
             extra_answers={str(k): str(v) for k, v in extra_raw.items()},
@@ -216,6 +230,8 @@ class CandidateProfile:
         collection_fields = (
             self.languages,
             self.work_modes,
+            self.target_role_families,
+            self.role_priorities,
             self.freelance.engagement_types,
             self.freelance.preferred_stack,
             self.freelance.services_offered,

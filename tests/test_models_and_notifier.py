@@ -20,6 +20,9 @@ class TestModelsAndNotifier(unittest.TestCase):
         self.assertTrue(profile.email)
         self.assertTrue(profile.freelance.hourly_rate)
         self.assertGreater(len(profile.freelance.preferred_stack), 0)
+        self.assertTrue(profile.allow_non_coding_it_roles)
+        self.assertGreater(len(profile.target_role_families), 0)
+        self.assertGreater(len(profile.role_priorities), 0)
 
     def test_control_metadata_serialization(self) -> None:
         meta = ControlMetadata.from_dom_dict(

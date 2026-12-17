@@ -473,6 +473,29 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
         assert runner.last_run_stats is not None
         self.assertEqual(runner.last_run_stats.duplicates, 1)
 
+    def test_evaluator_prompt_values_it_adjacent_roles_and_includes_role_priorities(self) -> None:
+        from src.models import CandidateProfile
+
+        ctx = CandidateContext(
+            profile=CandidateProfile(
+                full_name="Alex Rivera",
+                email="alex@example.com",
+                allow_non_coding_it_roles=True,
+                target_role_families=("Solutions Engineer", "Developer Advocate (DevRel)"),
+                role_priorities=("High compensation", "Globally remote"),
+            ),
+            resume_text="Senior .NET SaaS founder, OAuth security audits, AI tooling.",
+        )
+        prompt = OpportunityEvaluator._build_prompt(
+            opportunity=_make_opportunity("se_1", "https://example.com/se", "Solutions Engineer"),
+            candidate_context=ctx,
+            min_score=70,
+        )
+        lowered = prompt.lower()
+        self.assertIn("solutions engineer", lowered)
+        self.assertIn("high compensation", lowered)
+        self.assertIn("do not penalize", lowered)
+
     def test_runner_continues_after_evaluation_error_without_marking_failed_item_seen(
         self,
     ) -> None:

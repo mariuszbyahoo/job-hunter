@@ -46,6 +46,17 @@ _TRAILING_NOISE_RE = re.compile(r"\b(web\s+api|framework|ecosystem)\b", flags=re
 _MAX_SKILL_WORDS = 3
 _MAX_QUERY_WORDS = 10
 
+_IT_ADJACENT_QUERY_TEMPLATES: tuple[tuple[tuple[str, ...], str, OpportunityTypeHint], ...] = (
+    (("solutions engineer",), "Solutions Engineer {remote} SaaS API", "software_engineer"),
+    (("solutions architect",), "Solutions Architect {remote} cloud SaaS", "software_engineer"),
+    (("forward deployed", "implementation"), "Forward Deployed Engineer {remote} SaaS", "software_engineer"),
+    (("developer advocate", "devrel"), "Developer Advocate DevRel {remote} API", "software_engineer"),
+    (("technical product manager",), "Technical Product Manager {remote} API", "software_engineer"),
+    (("technical account manager",), "Technical Account Manager {remote} SaaS", "software_engineer"),
+    (("appsec", "oauth", "security consultant"), "AppSec OAuth security consultant {remote}", "freelance_gig"),
+    (("ai solutions", "ai enablement"), "AI Solutions Engineer {remote} apply", "software_engineer"),
+)
+
 
 @dataclass(frozen=True)
 class SearchQuery:
@@ -176,7 +187,12 @@ def build_search_queries(
             "freelance_gig",
         )
 
-    # 3. Extra stack-specific gig query if a third distinct skill is present
+    # 3. High-salary globally remote IT/software-adjacent roles (when enabled in profile)
+    if _allows_it_adjacent_roles(candidate_context):
+        for role_query, role_hint in _build_it_adjacent_queries(candidate_context, remote_pref):
+            _append(role_query, role_hint)
+
+    # 4. Extra stack-specific gig query if a third distinct skill is present
     if len(skills) >= 3:
         _append(
             f"contract {skills[1]} {skills[2]} developer {remote_pref}",
@@ -184,6 +200,30 @@ def build_search_queries(
         )
 
     return queries[:max_queries]
+
+
+def _allows_it_adjacent_roles(candidate_context: CandidateContext) -> bool:
+    if candidate_context.profile is None:
+        return False
+    return bool(
+        candidate_context.profile.allow_non_coding_it_roles
+        and candidate_context.profile.target_role_families
+    )
+
+
+def _build_it_adjacent_queries(
+    candidate_context: CandidateContext,
+    remote_pref: str,
+) -> list[tuple[str, OpportunityTypeHint]]:
+    profile = candidate_context.profile
+    if profile is None:
+        return []
+    families_blob = " | ".join(profile.target_role_families).lower()
+    generated: list[tuple[str, OpportunityTypeHint]] = []
+    for triggers, template, hint in _IT_ADJACENT_QUERY_TEMPLATES:
+        if any(trigger in families_blob for trigger in triggers):
+            generated.append((template.format(remote=remote_pref), hint))
+    return generated[:3]
 
 
 def _infer_work_mode_term(candidate_context: CandidateContext) -> str:

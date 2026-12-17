@@ -101,6 +101,37 @@ class TestDiscoveryQueryBuilder(unittest.TestCase):
             self.assertNotIn('"', sq.query)
             self.assertLessEqual(len(sq.query.split()), 10)
 
+    def test_generates_it_adjacent_queries_when_target_role_families_configured(self) -> None:
+        profile = CandidateProfile(
+            full_name="Alex Rivera",
+            email="alex@example.com",
+            work_modes=("Remote",),
+            allow_non_coding_it_roles=True,
+            target_role_families=(
+                "Solutions Engineer",
+                "Solutions Architect",
+                "Developer Advocate (DevRel)",
+                "Technical Product Manager (Platform / API / DevTools)",
+                "AppSec / OAuth Security Consultant",
+                "AI Solutions / Enablement Engineer",
+            ),
+            freelance=FreelancePreferences(preferred_stack=("C#", ".NET", "Python")),
+        )
+        ctx = CandidateContext(profile=profile, resume_text="Senior .NET, SaaS, OAuth, AI tooling.")
+
+        queries = build_search_queries(ctx, max_queries=8)
+        lowered_queries = [sq.query.lower() for sq in queries]
+        self.assertTrue(
+            any(
+                term in q
+                for q in lowered_queries
+                for term in ("solutions engineer", "solutions architect", "developer advocate", "technical product manager", "ai solutions", "appsec")
+            )
+        )
+        for sq in queries:
+            self.assertNotIn("/", sq.query)
+            self.assertNotIn('"', sq.query)
+
 
 if __name__ == "__main__":
     unittest.main()

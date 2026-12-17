@@ -144,20 +144,62 @@ class TestOpportunityPreFilter(unittest.TestCase):
     def test_filters_out_non_coding_roles(self) -> None:
         non_coding_titles = [
             "Senior Product Manager",
-            "Technical Product Owner",
+            "Product Owner",
             "Mechanical Engineer",
             "Management Consultant",
             "People Operations Specialist",
             "Customer Success Manager",
             "PLM Analyst",
-            "Engineering Manager",
-            "Field CTO",
+            "Account Executive",
+            "Legal Counsel",
+            "Senior Accountant",
+            "HVAC Field Technician",
         ]
         for title in non_coding_titles:
             with self.subTest(title=title):
                 decision = self.prefilter.evaluate(_make_opp(title=title, location="Remote (EU)"))
                 self.assertFalse(decision.allowed)
                 self.assertEqual(decision.category, "non_coding_role")
+
+    def test_allows_high_salary_it_adjacent_roles_when_enabled(self) -> None:
+        it_adjacent_titles = [
+            "Senior Solutions Engineer",
+            "Cloud Solutions Architect",
+            "Forward Deployed Engineer",
+            "Implementation Engineer (SaaS)",
+            "Developer Advocate (DevRel)",
+            "Technical Product Manager — Platform & API",
+            "Technical Product Manager (DevTools)",
+            "Technical Account Manager (SaaS)",
+            "AppSec / OAuth Security Consultant",
+            "AI Solutions Engineer",
+            "AI Enablement Engineer",
+        ]
+        for title in it_adjacent_titles:
+            with self.subTest(title=title):
+                decision = self.prefilter.evaluate(_make_opp(title=title, location="Remote"))
+                self.assertTrue(decision.allowed, f"Unexpectedly filtered: {decision.reason}")
+
+        # Still respects language and location hard filters on IT-adjacent roles.
+        german_se = self.prefilter.evaluate(
+            _make_opp(title="Solutions Engineer (m/w/d)", location="Remote")
+        )
+        self.assertFalse(german_se.allowed)
+        self.assertEqual(german_se.category, "language")
+
+        us_only_sa = self.prefilter.evaluate(
+            _make_opp(title="Solutions Architect", location="USA Only")
+        )
+        self.assertFalse(us_only_sa.allowed)
+        self.assertEqual(us_only_sa.category, "location")
+
+        # When allow_non_coding_it_roles=False, Technical Product Manager / TAM are blocked.
+        strict_pf = OpportunityPreFilter(PreFilterConfig(allow_non_coding_it_roles=False))
+        strict_decision = strict_pf.evaluate(
+            _make_opp(title="Technical Product Manager — API", location="Remote")
+        )
+        self.assertFalse(strict_decision.allowed)
+        self.assertEqual(strict_decision.category, "non_coding_role")
 
     def test_allows_coding_and_freelance_gig_titles(self) -> None:
         coding_titles = [

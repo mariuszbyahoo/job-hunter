@@ -23,7 +23,7 @@ DEFAULT_CANDIDATE_PATH = Path("candidate.json")
 DEFAULT_OPPORTUNITIES_PATH = Path("data/opportunities.sample.json")
 DEFAULT_CHROME_PROFILE_DIR = Path("pw_chrome_profile")
 DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
-DEFAULT_REMOTIVE_CATEGORY = "software-dev"
+DEFAULT_REMOTIVE_CATEGORY = "software-dev,product,devops-sysadmin,data"
 DEFAULT_DISCOVERY_PROVIDERS: tuple[str, ...] = (
     "remotive",
     "arbeitnow",

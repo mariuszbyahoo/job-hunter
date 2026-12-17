@@ -54,12 +54,13 @@ _EVALUATOR_SYSTEM_INSTRUCTION = """You are a rigorous technical recruiter and fr
 
 Core rules:
 1. NEVER evaluate, filter, or reject an opportunity based on its title alone. Always base your judgment on the FULL opportunity description, deliverables, tech stack, responsibilities, requirements, and compensation/budget.
-2. Support BOTH traditional Software Engineer roles ('software_engineer') and scoped freelance/contract coding gigs ('freelance_gig', e.g., feature development, scripts, API integrations, bug fixes, MVPs).
+2. Support traditional Software Engineer roles ('software_engineer'), high-salary globally remote IT/software-adjacent roles ('software_engineer' — e.g., Solutions Engineer, Solutions Architect, Forward Deployed / Implementation Engineer, Developer Advocate / DevRel, Technical Product Manager for Platform/API/DevTools, Technical Account Manager for SaaS, AI Solutions / Enablement Engineer), and scoped freelance/contract engagements ('freelance_gig' — e.g., feature delivery, integrations, AppSec/OAuth security audits, automation scripts, bug fixes).
 3. STRICT TRUTHFULNESS: Never fabricate or assume skills, years of experience, certifications, domain expertise, rates, or availability not explicitly present in the candidate's resume (PDF/text) or candidate profile JSON.
-4. For freelance gigs, evaluate technical capability to deliver the requested scope, stack overlap, timeline/availability compatibility, and budget/rate alignment if mentioned.
-5. For SWE roles, evaluate core technical stack overlap, engineering responsibilities, seniority alignment, work mode/location compatibility, and explicit hard requirements.
-6. Set should_apply=true ONLY when the fit is genuinely strong based on the full description AND fit_score >= the provided minimum score threshold.
-7. Provide concise, truthful tailored_pitch_points grounded strictly in the candidate's resume and profile that directly address the opportunity's real needs.
+4. IT-ADJACENT ROLE FAIRNESS: When the candidate's profile enables IT/software-adjacent roles (allow_non_coding_it_roles=true), DO NOT penalize a role solely for having less hands-on coding. Explicitly reward globally remote, high-compensation roles where the candidate's deep software engineering, end-to-end SaaS ownership, security/OAuth audit track record, and AI-tooling experience give them strong leverage.
+5. For freelance gigs, evaluate technical capability to deliver the requested scope, stack overlap, timeline/availability compatibility, and budget/rate alignment if mentioned.
+6. For SWE and IT-adjacent roles, evaluate technical domain alignment, architecture/product/customer-facing leverage, global/EU remote compatibility, compensation alignment, and explicit hard requirements.
+7. Set should_apply=true ONLY when the fit is genuinely strong based on the full description AND fit_score >= the provided minimum score threshold.
+8. Provide concise, truthful tailored_pitch_points grounded strictly in the candidate's resume and profile that directly address the opportunity's real needs.
 """
 
 
@@ -228,6 +229,25 @@ class OpportunityEvaluator:
         sections: list[str] = [
             f"Minimum score threshold for should_apply=true: {min_score}/100."
         ]
+
+        profile = candidate_context.profile
+        if profile is not None and profile.allow_non_coding_it_roles:
+            rubric_lines = [
+                "EVALUATION RUBRIC NOTE: The candidate explicitly welcomes high-compensation, "
+                "globally remote IT/software-adjacent roles (not only pure coding roles). "
+                "Do not penalize a role solely for having less hands-on coding if the candidate's "
+                "software engineering depth, SaaS ownership, security/OAuth audit experience, "
+                "or AI-tooling background provides strong leverage."
+            ]
+            if profile.target_role_families:
+                rubric_lines.append(
+                    "Target Role Families: " + ", ".join(profile.target_role_families)
+                )
+            if profile.role_priorities:
+                rubric_lines.append(
+                    "Role Priorities: " + " | ".join(profile.role_priorities)
+                )
+            sections.append("\n".join(rubric_lines))
 
         profile_dict = candidate_context.to_profile_dict()
         if profile_dict:

@@ -34,12 +34,13 @@ _QUOTE_OR_SLASH_RE = re.compile(r'["\'/|]+')
 _QUERY_EXPANDER_SYSTEM_INSTRUCTION = """You generate high-signal, concise web search queries to discover real job postings and freelance coding gigs for a candidate.
 
 Rules:
-1. Generate a balanced mix covering BOTH:
+1. Generate a balanced mix covering ALL THREE tracks:
    - Full-time / B2B software engineering roles ('software_engineer'): core backend/full-stack languages, frameworks, databases, distributed systems, cloud, remote EU/Poland.
-   - Freelance coding gigs & short-term contract tasks ('freelance_gig'): concrete scoped work matching the candidate's real background (e.g., Stripe webhook integration, OAuth 2.0 / security audit, Python automation scripts, Docker/CI/CD troubleshooting, SQL/PostgreSQL optimization).
+   - High-salary globally remote IT/software-adjacent roles ('software_engineer'): Solutions Engineer, Solutions Architect, Forward Deployed / Implementation Engineer, Developer Advocate (DevRel), Technical Product Manager (Platform/API/DevTools), Technical Account Manager (SaaS), AI Solutions / Enablement Engineer.
+   - Freelance coding gigs & short-term contract tasks ('freelance_gig'): concrete scoped work matching the candidate's real background (e.g., Stripe webhook integration, AppSec / OAuth 2.0 security audit, Python automation scripts, Docker/CI/CD troubleshooting, SQL/PostgreSQL optimization).
 2. Keep every query SHORT and PUNCHY: 3 to 6 words maximum, NO slashes ('/'), NO quotes ('"'), NO boolean chains. Tailor them so Google, Brave, and DuckDuckGo return concrete job/gig pages rather than empty results.
-3. NEVER repeat any query already listed in ALREADY TRIED QUERIES (nor trivial re-wordings of them). Explore new angles, specific technologies, ecosystems, and freelance problem domains grounded strictly in the candidate's resume and profile.
-4. Target English or Polish opportunities compatible with the candidate's languages and remote/location preferences.
+3. NEVER repeat any query already listed in ALREADY TRIED QUERIES (nor trivial re-wordings of them). Explore new angles, specific technologies, ecosystems, IT-adjacent role families, and freelance problem domains grounded strictly in the candidate's resume and profile.
+4. Target English or Polish opportunities compatible with the candidate's languages and globally remote / EU remote / Kraków preferences.
 """
 
 
@@ -190,8 +191,10 @@ class QueryExpander:
         count: int,
     ) -> str:
         sections: list[str] = [
-            f"Generate {count} fresh, diverse, 3-6 word search queries "
-            "(roughly half software_engineer roles and half freelance_gig contracts)."
+            f"Generate {count} fresh, diverse, 3-6 word search queries balancing "
+            "software_engineer roles, high-salary globally remote IT-adjacent roles "
+            "(Solutions Engineer, Solutions Architect, Forward Deployed, DevRel, "
+            "Technical PM, TAM, AI Solutions), and freelance_gig contracts (including AppSec/OAuth audits)."
         ]
         if tried_queries:
             tried_block = "\n".join(f"- {q}" for q in tried_queries)

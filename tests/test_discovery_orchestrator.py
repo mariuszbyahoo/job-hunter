@@ -19,6 +19,7 @@ from src.discovery.base import DiscoveryConfig
 from src.discovery.orchestrator import OpportunityDiscovery, build_default_providers
 from src.discovery.search_provider import (
     ALLOWED_SEARCH_ENGINES,
+    DEFAULT_SEARCH_QUERY_DELAY_SECONDS,
     RawSearchHit,
     WebSearchProvider,
     is_noisy_search_url,
@@ -619,6 +620,65 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
 
             self.assertEqual([o.id for o in result.opportunities], ["arb_1", "rem_3"])
             self.assertEqual(result.duplicate_count, 1)
+
+    def test_remotive_supports_multiple_comma_separated_categories_and_isolates_errors(self) -> None:
+        ctx = _sample_context()
+        requested_urls: list[str] = []
+
+        def fake_multi_fetch(url: str, _timeout: float):
+            requested_urls.append(url)
+            if "category=software-dev" in url:
+                return {
+                    "jobs": [
+                        {
+                            "id": 101,
+                            "title": "Senior Backend Engineer",
+                            "company_name": "DevCo",
+                            "category": "Software Development",
+                            "url": "https://remotive.com/jobs/101",
+                            "description": "<p>Build distributed APIs.</p>",
+                        }
+                    ]
+                }
+            if "category=product" in url:
+                return {
+                    "jobs": [
+                        {
+                            "id": 102,
+                            "title": "Technical Product Manager (API)",
+                            "company_name": "ApiCo",
+                            "category": "Product",
+                            "url": "https://remotive.com/jobs/102",
+                            "description": "<p>Own developer API roadmap.</p>",
+                        }
+                    ]
+                }
+            if "category=devops-sysadmin" in url:
+                raise TimeoutError("category timeout")
+            if "category=data" in url:
+                return {
+                    "jobs": [
+                        {
+                            "id": 103,
+                            "title": "AI Solutions Engineer",
+                            "company_name": "DataCo",
+                            "category": "Data",
+                            "url": "https://remotive.com/jobs/103",
+                            "description": "<p>Enable enterprise AI deployments.</p>",
+                        }
+                    ]
+                }
+            return {"jobs": []}
+
+        provider = RemotiveProvider(
+            category="software-dev,product,devops-sysadmin,data",
+            json_fetcher=fake_multi_fetch,
+        )
+        items = provider.discover(ctx, limit=10)
+
+        self.assertEqual(len(requested_urls), 4)
+        self.assertEqual({item.id for item in items}, {"remotive_101", "remotive_102", "remotive_103"})
+        self.assertGreaterEqual(DEFAULT_SEARCH_QUERY_DELAY_SECONDS, 3.5)
 
 
 if __name__ == "__main__":

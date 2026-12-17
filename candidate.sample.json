@@ -16,6 +16,24 @@
   "work_modes": [
     "Remote"
   ],
+  "allow_non_coding_it_roles": true,
+  "target_role_families": [
+    "Software Engineer (Backend / Full-Stack)",
+    "Freelance / Contract Software Development",
+    "Solutions Engineer",
+    "Solutions Architect",
+    "Forward Deployed / Implementation Engineer",
+    "Developer Advocate (DevRel)",
+    "Technical Product Manager (Platform / API / DevTools)",
+    "Technical Account Manager (SaaS)",
+    "AppSec / OAuth Security Consultant",
+    "AI Solutions / Enablement Engineer"
+  ],
+  "role_priorities": [
+    "High compensation (globally competitive B2B/salary)",
+    "Globally remote or EU-remote async-friendly culture",
+    "Roles leveraging software engineering, SaaS architecture, security, and AI tooling"
+  ],
   "freelance": {
     "hourly_rate": "70 - 90 USD/hr",
     "daily_rate": "550 - 700 USD/day",

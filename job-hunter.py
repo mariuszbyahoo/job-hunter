@@ -248,6 +248,12 @@ def build_discovery_config(
     else:
         resolved_max_results = config.max_results
 
+    resolved_remotive_category = (
+        profile_disc.remotive_category
+        if (profile_disc is not None and profile_disc.remotive_category)
+        else config.remotive_category
+    )
+
     return DiscoveryConfig(
         enabled_providers=enabled_providers,
         max_results=resolved_max_results,
@@ -255,6 +261,7 @@ def build_discovery_config(
         ignore_seen=config.ignore_seen,
         extra_rss_feeds=profile_disc.extra_rss_feeds if profile_disc is not None else (),
         custom_queries=profile_disc.custom_queries if profile_disc is not None else (),
+        remotive_category=resolved_remotive_category,
         tavily_api_key=config.tavily_api_key,
         http_timeout_seconds=DEFAULT_HTTP_TIMEOUT_SECONDS,
     )

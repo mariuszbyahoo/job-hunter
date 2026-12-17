@@ -30,7 +30,57 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WHITESPACE_RE = re.compile(r"\s+")
 _USER_AGENT = "job-hunter/1.0 (+https://localhost)"
 
+# Explicit non-IT department tags used to conservatively drop unrelated listings (e.g. Customer Service).
+_NON_IT_DEPARTMENT_TAGS: frozenset[str] = frozenset(
+    {
+        "customer service",
+        "customer support",
+        "sales",
+        "business development",
+        "human resources",
+        "hr",
+        "recruiting",
+        "accounting",
+        "finance",
+        "legal",
+        "marketing",
+        "office management",
+        "administration",
+        "hospitality",
+        "retail",
+    }
+)
+
 JsonFetcher = Callable[[str, float], Any]
+
+
+def matches_remotive_category(raw_category: str, requested_category: str) -> bool:
+    """Return True when a Remotive item's category metadata matches the requested slug.
+
+    Items with empty/missing category metadata are allowed through so partial payloads
+    still proceed to full-description evaluation.
+    """
+    cleaned_raw = raw_category.strip().lower()
+    cleaned_req = requested_category.strip().lower()
+    if not cleaned_raw or not cleaned_req:
+        return True
+
+    if cleaned_raw == cleaned_req or cleaned_raw.replace(" ", "-") == cleaned_req:
+        return True
+
+    # Match slug tokens (e.g. 'software-dev' matches 'Software Development').
+    req_tokens = [tok for tok in re.split(r"[-_/&\s]+", cleaned_req) if len(tok) >= 3]
+    if req_tokens and all(tok in cleaned_raw for tok in req_tokens):
+        return True
+    return False
+
+
+def is_strictly_non_tech_tags(tags: Sequence[str]) -> bool:
+    """Return True only when tags are present and EVERY tag is a known non-IT department."""
+    normalized = [tag.strip().lower() for tag in tags if tag.strip()]
+    if not normalized:
+        return False
+    return all(tag in _NON_IT_DEPARTMENT_TAGS for tag in normalized)
 
 
 def fetch_json_url(url: str, timeout_seconds: float) -> Any:
@@ -68,14 +118,27 @@ class RemotiveProvider:
         limit: int = DEFAULT_PER_PROVIDER_LIMIT,
     ) -> list[Opportunity]:
         del candidate_context  # Remotive returns full descriptions; Gemini evaluates full content.
-        query = urlencode({"category": self._category, "limit": max(1, limit)})
+        query_params: dict[str, Any] = {"limit": max(1, limit)}
+        if self._category.strip():
+            query_params["category"] = self._category.strip()
+        query = urlencode(query_params)
         url = f"{REMOTIVE_API_URL}?{query}"
         payload = self._json_fetcher(url, self._timeout_seconds)
         raw_jobs = payload.get("jobs", []) if isinstance(payload, dict) else []
 
         results: list[Opportunity] = []
-        for raw in raw_jobs[:limit]:
+        for raw in raw_jobs:
+            if len(results) >= limit:
+                break
             if not isinstance(raw, dict):
+                continue
+            raw_category = str(raw.get("category") or "")
+            if not matches_remotive_category(raw_category, self._category):
+                logger.debug(
+                    "Skipping Remotive job in non-matching category %r (requested %r).",
+                    raw_category,
+                    self._category,
+                )
                 continue
             apply_url = str(raw.get("url") or "").strip()
             description = _clean_html(str(raw.get("description") or ""))
@@ -142,8 +205,23 @@ class ArbeitnowProvider:
         raw_jobs = payload.get("data", []) if isinstance(payload, dict) else []
 
         results: list[Opportunity] = []
-        for raw in raw_jobs[:limit]:
+        for raw in raw_jobs:
+            if len(results) >= limit:
+                break
             if not isinstance(raw, dict):
+                continue
+            raw_tags = raw.get("tags") or []
+            requirements = (
+                tuple(str(tag).strip() for tag in raw_tags if str(tag).strip())
+                if isinstance(raw_tags, list)
+                else ()
+            )
+            if is_strictly_non_tech_tags(requirements):
+                logger.debug(
+                    "Skipping Arbeitnow non-IT listing with tags=%s (%r).",
+                    requirements,
+                    raw.get("title"),
+                )
                 continue
             apply_url = str(raw.get("url") or "").strip()
             description = _clean_html(str(raw.get("description") or ""))
@@ -166,12 +244,6 @@ class ArbeitnowProvider:
                 "freelance_gig"
                 if any(token in engagement.lower() for token in ("freelance", "contract"))
                 else "software_engineer"
-            )
-            raw_tags = raw.get("tags") or []
-            requirements = (
-                tuple(str(tag).strip() for tag in raw_tags if str(tag).strip())
-                if isinstance(raw_tags, list)
-                else ()
             )
             slug = str(raw.get("slug") or _stable_hash(apply_url)).strip()
             results.append(

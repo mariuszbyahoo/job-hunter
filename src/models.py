@@ -83,6 +83,7 @@ class DiscoveryPreferences:
     enabled_providers: tuple[str, ...] = ()
     extra_rss_feeds: tuple[str, ...] = ()
     custom_queries: tuple[str, ...] = ()
+    remotive_category: str = ""
     max_results: int | None = None
 
 
@@ -157,6 +158,7 @@ class CandidateProfile:
                 for x in discovery_raw.get("custom_queries", ())
                 if str(x).strip()
             ),
+            remotive_category=str(discovery_raw.get("remotive_category", "")).strip(),
             max_results=int(raw_max_results) if raw_max_results is not None else None,
         )
 

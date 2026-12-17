@@ -19,6 +19,7 @@ DEFAULT_CANDIDATE_PATH = Path("candidate.json")
 DEFAULT_OPPORTUNITIES_PATH = Path("data/opportunities.sample.json")
 DEFAULT_CHROME_PROFILE_DIR = Path("pw_chrome_profile")
 DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
+DEFAULT_REMOTIVE_CATEGORY = "software-dev"
 DEFAULT_DISCOVERY_PROVIDERS: tuple[str, ...] = (
     "remotive",
     "arbeitnow",
@@ -52,6 +53,7 @@ class AppConfig:
     seen_db_path: Path = DEFAULT_SEEN_DB_PATH
     ignore_seen: bool = False
     discovery_providers: tuple[str, ...] = DEFAULT_DISCOVERY_PROVIDERS
+    remotive_category: str = DEFAULT_REMOTIVE_CATEGORY
     tavily_api_key: str = ""
     headless: bool = False
     evaluate_only: bool = False
@@ -139,6 +141,10 @@ class AppConfig:
             seen_db_path=seen_db_path if seen_db_path is not None else env_seen_db,
             ignore_seen=ignore_seen,
             discovery_providers=resolved_providers,
+            remotive_category=(
+                os.getenv("REMOTIVE_CATEGORY", DEFAULT_REMOTIVE_CATEGORY).strip()
+                or DEFAULT_REMOTIVE_CATEGORY
+            ),
             tavily_api_key=os.getenv("TAVILY_API_KEY", "").strip(),
             headless=False,
             evaluate_only=evaluate_only,

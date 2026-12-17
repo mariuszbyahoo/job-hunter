@@ -10,9 +10,11 @@ from src.discovery.api_providers import (
     ArbeitnowProvider,
     RemotiveProvider,
     WeWorkRemotelyProvider,
+    is_strictly_non_tech_tags,
+    matches_remotive_category,
 )
 from src.discovery.orchestrator import OpportunityDiscovery
-from src.discovery.search_provider import RawSearchHit, WebSearchProvider
+from src.discovery.search_provider import RawSearchHit, WebSearchProvider, is_noisy_search_url
 from src.discovery.store import SeenOpportunityStore
 from src.models import CandidateContext, CandidateProfile, FreelancePreferences, Opportunity
 from src.sources import FeedOpportunitySource
@@ -64,26 +66,45 @@ class _FailingProvider:
 class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
     def test_remotive_and_arbeitnow_providers_parse_mocked_payloads(self) -> None:
         ctx = _sample_context()
+        requested_urls: list[str] = []
 
-        remotive = RemotiveProvider(
-            json_fetcher=lambda _url, _timeout: {
+        def fake_remotive_fetch(url: str, _timeout: float):
+            requested_urls.append(url)
+            return {
                 "jobs": [
+                    {
+                        "id": 41,
+                        "title": "Customer Service Representative",
+                        "company_name": "SupportCo",
+                        "category": "Customer Service",
+                        "url": "https://remotive.com/jobs/41",
+                        "description": "<p>Answer support tickets all day.</p>",
+                        "job_type": "full_time",
+                    },
                     {
                         "id": 42,
                         "title": "Contract Python Integration Engineer",
                         "company_name": "CloudCo",
+                        "category": "Software Development",
                         "url": "https://remotive.com/jobs/42",
                         "description": "<p>Build <b>Stripe</b> webhooks in Python.</p>",
                         "job_type": "contract",
                         "salary": "$75/hr",
                         "candidate_required_location": "Worldwide",
                         "tags": ["Python", "Stripe"],
-                    }
+                    },
                 ]
             }
+
+        remotive = RemotiveProvider(
+            category="software-dev",
+            json_fetcher=fake_remotive_fetch,
         )
         remotive_items = remotive.discover(ctx, limit=5)
+        self.assertEqual(len(requested_urls), 1)
+        self.assertIn("category=software-dev", requested_urls[0])
         self.assertEqual(len(remotive_items), 1)
+        self.assertEqual(remotive_items[0].id, "remotive_42")
         self.assertEqual(remotive_items[0].opportunity_type_hint, "freelance_gig")
         self.assertEqual(
             remotive_items[0].opportunity_description,
@@ -94,6 +115,17 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
             json_fetcher=lambda _url, _timeout: {
                 "data": [
                     {
+                        "slug": "customer-service-rep",
+                        "title": "Customer Service Representative",
+                        "company_name": "RetailCo",
+                        "url": "https://arbeitnow.com/view/customer-service-rep",
+                        "description": "Handle phone inquiries.",
+                        "remote": True,
+                        "location": "Berlin",
+                        "job_types": ["Full-time"],
+                        "tags": ["Customer Service"],
+                    },
+                    {
                         "slug": "senior-dotnet-dev",
                         "title": "Senior .NET Engineer",
                         "company_name": "EuroTech",
@@ -103,15 +135,84 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
                         "location": "Berlin",
                         "job_types": ["Full-time"],
                         "tags": [".NET", "PostgreSQL"],
-                    }
+                    },
                 ]
             }
         )
         arbeitnow_items = arbeitnow.discover(ctx, limit=5)
         self.assertEqual(len(arbeitnow_items), 1)
+        self.assertEqual(arbeitnow_items[0].id, "arbeitnow_senior-dotnet-dev")
         self.assertEqual(arbeitnow_items[0].opportunity_type_hint, "software_engineer")
         self.assertIn("Remote", arbeitnow_items[0].location)
         self.assertIn("ASP.NET Core & PostgreSQL", arbeitnow_items[0].opportunity_description)
+
+    def test_category_and_non_tech_tag_helpers(self) -> None:
+        self.assertTrue(matches_remotive_category("Software Development", "software-dev"))
+        self.assertTrue(matches_remotive_category("", "software-dev"))
+        self.assertFalse(matches_remotive_category("Customer Service", "software-dev"))
+
+        self.assertTrue(is_strictly_non_tech_tags(["Customer Service"]))
+        self.assertTrue(is_strictly_non_tech_tags(["Sales", "Marketing"]))
+        self.assertFalse(is_strictly_non_tech_tags(["Customer Service", "Python"]))
+        self.assertFalse(is_strictly_non_tech_tags([]))
+
+    def test_noisy_search_url_filter_blocks_ads_and_generic_search_pages(self) -> None:
+        noisy_urls = [
+            "https://www.bing.com/aclick?ld=e8abc123&u=https%3a%2f%2fexample.com",
+            "https://example.com/aclick?campaign=123",
+            "https://www.googleadservices.com/pagead/aclk?sa=L",
+            "https://www.indeed.com/q-python-developer-jobs.html",
+            "https://pl.indeed.com/q-software-engineer-jobs.html",
+            "https://www.indeed.com/jobs?q=python&l=remote",
+            "https://www.google.com/search?q=remote+python+developer",
+            "https://www.bing.com/search?q=freelance+stripe+developer",
+            "https://www.linkedin.com/jobs/search?keywords=dotnet",
+            "https://www.glassdoor.com/Job/remote-python-jobs-SRCH_KO0,13.htm",
+            "https://duckduckgo.com/y.js?ad_domain=example.com",
+        ]
+        for url in noisy_urls:
+            with self.subTest(noisy_url=url):
+                self.assertTrue(is_noisy_search_url(url))
+
+        valid_urls = [
+            "https://boards.greenhouse.io/northstar/jobs/4123456",
+            "https://jobs.lever.co/acme/12345-backend-engineer",
+            "https://www.indeed.com/viewjob?jk=987654321",
+            "https://www.linkedin.com/jobs/view/3987654321/",
+            "https://company.example.com/careers/senior-dotnet-engineer",
+            "https://www.upwork.com/freelance-jobs/apply/stripe-sync_~012345/",
+        ]
+        for url in valid_urls:
+            with self.subTest(valid_url=url):
+                self.assertFalse(is_noisy_search_url(url))
+
+    def test_web_search_provider_filters_out_ad_and_aggregator_links(self) -> None:
+        ctx = _sample_context()
+
+        def fake_backend(_query: str, _max_res: int, _timeout: float) -> list[RawSearchHit]:
+            return [
+                RawSearchHit(
+                    title="Sponsored Ad",
+                    url="https://www.bing.com/aclick?ld=xyz",
+                    snippet="Click here for jobs.",
+                ),
+                RawSearchHit(
+                    title="Indeed Python Jobs",
+                    url="https://www.indeed.com/q-python-jobs.html",
+                    snippet="1,000+ Python jobs.",
+                ),
+                RawSearchHit(
+                    title="Stripe Integration Freelance Contract",
+                    url="https://boards.greenhouse.io/clientco/jobs/999",
+                    snippet="Build idempotent Stripe webhook sync in Python.",
+                ),
+            ]
+
+        provider = WebSearchProvider(search_backend=fake_backend, max_queries=1)
+        items = provider.discover(ctx, limit=5)
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].apply_url, "https://boards.greenhouse.io/clientco/jobs/999")
 
     def test_weworkremotely_continues_when_one_rss_feed_fails(self) -> None:
         ctx = _sample_context()

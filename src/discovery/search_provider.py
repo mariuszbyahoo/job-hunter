@@ -19,6 +19,18 @@ logger = logging.getLogger(__name__)
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 _USER_AGENT = "job-hunter/1.0 (+https://localhost)"
 
+_AD_REDIRECT_HOSTS: tuple[str, ...] = (
+    "googleadservices.com",
+    "doubleclick.net",
+    "r.search.yahoo.com",
+    "ads.linkedin.com",
+)
+_AD_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
+    "/aclick",
+    "/aclk",
+    "/y.js",
+)
+
 
 @dataclass(frozen=True)
 class RawSearchHit:
@@ -30,6 +42,74 @@ class RawSearchHit:
 
 
 SearchBackend = Callable[[str, int, float], list[RawSearchHit]]
+
+
+def is_noisy_search_url(url: str) -> bool:
+    """Return True for ad redirects and generic search/aggregator index pages.
+
+    Keeps individual job/gig posting URLs (e.g., Greenhouse, Lever, company careers,
+    specific LinkedIn ``/jobs/view/`` or Indeed ``/viewjob`` links) while dropping
+    click-tracker ads and generic search-result pages.
+    """
+    cleaned = url.strip()
+    if not cleaned:
+        return True
+
+    parts = urlsplit(cleaned)
+    host = parts.netloc.lower().removeprefix("www.")
+    path = parts.path.lower()
+    query = parts.query.lower()
+
+    if not host:
+        return True
+
+    # 1. Explicit ad click/redirect domains and paths (e.g., bing.com/aclick, /aclick?).
+    if any(host == domain or host.endswith(f".{domain}") for domain in _AD_REDIRECT_HOSTS):
+        return True
+    if any(marker in path for marker in _AD_REDIRECT_PATH_MARKERS):
+        return True
+    if host == "duckduckgo.com" and (path.startswith("/l/") or path == "/y.js"):
+        return True
+
+    # 2. Generic web search result pages.
+    if host.endswith("google.com") and path.startswith("/search"):
+        return True
+    if host.endswith("bing.com") and (path.startswith("/search") or path.startswith("/jobs/search")):
+        return True
+    if host == "search.yahoo.com":
+        return True
+    if host == "duckduckgo.com" and path in {"", "/"} and "q=" in query:
+        return True
+
+    # 3. Generic aggregator search/directory pages rather than specific postings.
+    if host == "indeed.com" or host.endswith(".indeed.com"):
+        if path.startswith(("/q-", "/l-")):
+            return True
+        if path in {"/jobs", "/jobs/"} and "jk=" not in query:
+            return True
+
+    if host.endswith("linkedin.com") and path.startswith("/jobs/search"):
+        return True
+
+    if "glassdoor." in host and "-jobs-srch_" in path:
+        return True
+
+    if host.endswith("simplyhired.com") and path.startswith("/search"):
+        return True
+
+    if host.endswith("monster.com") and path.startswith("/jobs/search"):
+        return True
+
+    if host.endswith("jooble.org") and path.startswith("/jobs-"):
+        return True
+
+    if host.endswith("talent.com") and path in {"/jobs", "/jobs/"}:
+        return True
+
+    if host.endswith("ziprecruiter.com") and path.startswith("/jobs/"):
+        return True
+
+    return False
 
 
 def search_with_tavily(
@@ -140,14 +220,17 @@ class WebSearchProvider:
 
         backend = self._resolve_backend()
         per_query_limit = max(2, (limit + len(queries) - 1) // len(queries))
+        # Over-fetch slightly so filtering out ad/search links does not starve real postings.
+        raw_fetch_limit = per_query_limit + 2
         opportunities: list[Opportunity] = []
         failed_queries = 0
+        filtered_noisy = 0
 
         for search_query in queries:
             if len(opportunities) >= limit:
                 break
             try:
-                hits = backend(search_query.query, per_query_limit, self._timeout_seconds)
+                hits = backend(search_query.query, raw_fetch_limit, self._timeout_seconds)
             except Exception as exc:
                 failed_queries += 1
                 logger.warning(
@@ -158,6 +241,10 @@ class WebSearchProvider:
                 continue
 
             for hit in hits:
+                if is_noisy_search_url(hit.url):
+                    filtered_noisy += 1
+                    logger.debug("Filtered noisy/ad search URL: %s", hit.url)
+                    continue
                 domain = urlsplit(hit.url).netloc or "Web"
                 opp_id = f"web_{hashlib.sha256(hit.url.encode('utf-8')).hexdigest()[:12]}"
                 opportunities.append(
@@ -177,6 +264,12 @@ class WebSearchProvider:
                 )
                 if len(opportunities) >= limit:
                     break
+
+        if filtered_noisy:
+            logger.info(
+                "WebSearchProvider filtered %d ad/generic search URL(s).",
+                filtered_noisy,
+            )
 
         if not opportunities and failed_queries == len(queries):
             raise RuntimeError("All web search queries failed.")

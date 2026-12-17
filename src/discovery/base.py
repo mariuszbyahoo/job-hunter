@@ -10,6 +10,7 @@ from src.models import CandidateContext, Opportunity
 
 DEFAULT_MAX_RESULTS = 15
 DEFAULT_PER_PROVIDER_LIMIT = 15
+DEFAULT_REMOTIVE_CATEGORY = "software-dev"
 DEFAULT_PROVIDERS: tuple[str, ...] = (
     "remotive",
     "arbeitnow",
@@ -50,6 +51,7 @@ class DiscoveryConfig:
     ignore_seen: bool = False
     extra_rss_feeds: tuple[str, ...] = ()
     custom_queries: tuple[str, ...] = ()
+    remotive_category: str = DEFAULT_REMOTIVE_CATEGORY
     tavily_api_key: str = ""
     http_timeout_seconds: float = 15.0
 

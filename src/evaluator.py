@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
+from collections.abc import Callable
 
 from google import genai
 from google.genai import types
@@ -10,6 +13,28 @@ from google.genai import types
 from src.config import DEFAULT_EVALUATION_TEMPERATURE, DEFAULT_GEMINI_MODEL
 from src.models import CandidateContext, Opportunity
 from src.schemas import OpportunityEvaluation
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_EVALUATION_MAX_ATTEMPTS = 3
+DEFAULT_RETRY_BACKOFF_SECONDS = 1.5
+
+_TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
+    "503",
+    "unavailable",
+    "429",
+    "resource_exhausted",
+    "rate limit",
+    "too many requests",
+    "overloaded",
+    "temporarily unavailable",
+    "502",
+    "504",
+    "timed out",
+    "timeout",
+    "connection reset",
+)
 
 _EVALUATOR_SYSTEM_INSTRUCTION = """You are a rigorous technical recruiter and freelance scope advisor evaluating whether a candidate should pursue an opportunity.
 
@@ -28,6 +53,17 @@ class EvaluationError(RuntimeError):
     """Raised when Gemini fails to return a valid OpportunityEvaluation."""
 
 
+def is_transient_api_error(exc: Exception) -> bool:
+    """Return True when an exception indicates a retryable Gemini API error (e.g., 503/429)."""
+    for attr in ("code", "status_code"):
+        status = getattr(exc, attr, None)
+        if isinstance(status, int) and status in _TRANSIENT_HTTP_CODES:
+            return True
+
+    message = str(exc).lower()
+    return any(marker in message for marker in _TRANSIENT_ERROR_MARKERS)
+
+
 class OpportunityEvaluator:
     """Evaluates full opportunity descriptions against merged candidate resume and profile."""
 
@@ -37,10 +73,18 @@ class OpportunityEvaluator:
         *,
         model: str = DEFAULT_GEMINI_MODEL,
         temperature: float = DEFAULT_EVALUATION_TEMPERATURE,
+        max_attempts: int = DEFAULT_EVALUATION_MAX_ATTEMPTS,
+        base_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
+        if max_attempts < 1:
+            raise ValueError(f"max_attempts must be at least 1, got {max_attempts}.")
         self._client = client
         self._model = model
         self._temperature = temperature
+        self._max_attempts = max_attempts
+        self._base_backoff_seconds = base_backoff_seconds
+        self._sleep_fn = sleep_fn
 
     def evaluate(
         self,
@@ -49,27 +93,13 @@ class OpportunityEvaluator:
         candidate_context: CandidateContext,
         min_score: int,
     ) -> OpportunityEvaluation:
-        """Evaluate an opportunity's full description and return structured fit data."""
+        """Evaluate an opportunity's full description with retries on transient API errors."""
         prompt = self._build_prompt(
             opportunity=opportunity,
             candidate_context=candidate_context,
             min_score=min_score,
         )
-        try:
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=_EVALUATOR_SYSTEM_INSTRUCTION,
-                    response_mime_type="application/json",
-                    response_schema=OpportunityEvaluation,
-                    temperature=self._temperature,
-                ),
-            )
-        except Exception as exc:
-            raise EvaluationError(
-                f"Gemini evaluation failed for opportunity '{opportunity.id}': {exc}"
-            ) from exc
+        response = self._generate_with_retry(opportunity_id=opportunity.id, prompt=prompt)
 
         raw_text = (response.text or "").strip()
         if not raw_text:
@@ -88,6 +118,43 @@ class OpportunityEvaluator:
         if evaluation.fit_score < min_score and evaluation.should_apply:
             return evaluation.model_copy(update={"should_apply": False})
         return evaluation
+
+    def _generate_with_retry(self, *, opportunity_id: str, prompt: str):
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                return self._client.models.generate_content(
+                    model=self._model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=_EVALUATOR_SYSTEM_INSTRUCTION,
+                        response_mime_type="application/json",
+                        response_schema=OpportunityEvaluation,
+                        temperature=self._temperature,
+                    ),
+                )
+            except Exception as exc:
+                last_exc = exc
+                should_retry = (
+                    attempt < self._max_attempts and is_transient_api_error(exc)
+                )
+                if not should_retry:
+                    break
+
+                delay_seconds = self._base_backoff_seconds * (2 ** (attempt - 1))
+                logger.warning(
+                    "Transient Gemini API error for '%s' (attempt %d/%d); retrying in %.1fs: %s",
+                    opportunity_id,
+                    attempt,
+                    self._max_attempts,
+                    delay_seconds,
+                    exc,
+                )
+                self._sleep_fn(delay_seconds)
+
+        raise EvaluationError(
+            f"Gemini evaluation failed for opportunity '{opportunity_id}': {last_exc}"
+        ) from last_exc
 
     @staticmethod
     def _build_prompt(

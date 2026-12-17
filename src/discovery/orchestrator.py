@@ -26,7 +26,10 @@ logger = logging.getLogger(__name__)
 def build_default_providers(config: DiscoveryConfig) -> list[OpportunityProvider]:
     """Instantiate enabled built-in web discovery providers from ``DiscoveryConfig``."""
     registry: dict[str, OpportunityProvider] = {
-        "remotive": RemotiveProvider(timeout_seconds=config.http_timeout_seconds),
+        "remotive": RemotiveProvider(
+            category=config.remotive_category,
+            timeout_seconds=config.http_timeout_seconds,
+        ),
         "arbeitnow": ArbeitnowProvider(timeout_seconds=config.http_timeout_seconds),
         "weworkremotely": WeWorkRemotelyProvider(
             extra_feed_urls=config.extra_rss_feeds,

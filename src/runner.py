@@ -13,7 +13,7 @@ from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
 from src.discovery.store import SeenOpportunityStore
-from src.evaluator import OpportunityEvaluator, passes_application_gate
+from src.evaluator import EvaluationError, OpportunityEvaluator, passes_application_gate
 from src.models import CandidateContext, Opportunity
 from src.notifier import Notifier
 from src.schemas import FormAction, OpportunityEvaluation
@@ -72,11 +72,24 @@ class ApplicationRunner:
             print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
             print(f"{'=' * 72}")
 
-            summary = self.run_single(
-                opportunity=opportunity,
-                candidate_context=candidate_context,
-            )
-            summaries.append(summary)
+            try:
+                summary = self.run_single(
+                    opportunity=opportunity,
+                    candidate_context=candidate_context,
+                )
+                summaries.append(summary)
+            except EvaluationError as exc:
+                # Do not mark failed evaluations as seen so transient errors can be retried later.
+                logger.error(
+                    "Evaluation failed for '%s' (%s); skipping without marking as seen: %s",
+                    opportunity.title,
+                    opportunity.id,
+                    exc,
+                )
+                print(
+                    f"\n[ERROR] Evaluation failed for '{opportunity.title}' "
+                    f"(left unseen for future retry): {exc}"
+                )
 
         return summaries
 

@@ -169,9 +169,9 @@ Register `sdlc-rag-mcp` in Antigravity (`~/.gemini/config/mcp_config.json`):
 {
   "mcpServers": {
     "sdlc-rag-mcp": {
-      "command": "/Users/mariuszbudzisz/dev/sdlc-rag-mcp/.venv/bin/python",
+      "command": "/Users/mariuszbudzisz/dev/AI-dev/sdlc-rag-mcp/.venv/bin/python",
       "args": [
-        "/Users/mariuszbudzisz/dev/sdlc-rag-mcp/server.py"
+        "/Users/mariuszbudzisz/dev/AI-dev/sdlc-rag-mcp/server.py"
       ],
       "env": {
         "GEMINI_API_KEY": "YOUR_GEMINI_API_KEY",

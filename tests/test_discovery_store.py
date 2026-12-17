@@ -49,6 +49,12 @@ class TestSeenOpportunityStore(unittest.TestCase):
             self.assertEqual(skipped, 1)
             self.assertEqual([o.id for o in unseen], ["remotive_2"])
 
+            fingerprints = reopened.list_fingerprints()
+            self.assertEqual(len(fingerprints), 1)
+            self.assertEqual(fingerprints[0].title, "Role")
+            self.assertEqual(fingerprints[0].organization, "Acme")
+            self.assertIn("engineering", fingerprints[0].description_snippet.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,13 +8,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from src.discovery.base import normalize_opportunity_url
+from src.discovery.deduplicator import (
+    OpportunityFingerprint,
+    normalize_description_snippet,
+)
 from src.models import Opportunity
 
 DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
 
 
 class SeenOpportunityStore:
-    """Persists qualified opportunity URLs and IDs so accepted listings are not duplicated."""
+    """Persists seen opportunity URLs, IDs, and fingerprints across runs."""
 
     def __init__(self, db_path: Path = DEFAULT_SEEN_DB_PATH) -> None:
         self._db_path = db_path
@@ -38,6 +42,8 @@ class SeenOpportunityStore:
                     normalized_url TEXT NOT NULL,
                     source_name TEXT NOT NULL,
                     title TEXT NOT NULL,
+                    organization TEXT NOT NULL DEFAULT '',
+                    description_snippet TEXT NOT NULL DEFAULT '',
                     first_seen_at TEXT NOT NULL,
                     last_seen_at TEXT NOT NULL,
                     last_fit_score INTEGER,
@@ -45,6 +51,7 @@ class SeenOpportunityStore:
                 )
                 """
             )
+            self._ensure_optional_columns(conn)
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_seen_opportunity_id
@@ -56,6 +63,22 @@ class SeenOpportunityStore:
                 CREATE INDEX IF NOT EXISTS idx_seen_normalized_url
                 ON seen_opportunities (normalized_url)
                 """
+            )
+
+    @staticmethod
+    def _ensure_optional_columns(conn: sqlite3.Connection) -> None:
+        """Upgrade older SQLite databases in-place without losing stored rows."""
+        existing = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(seen_opportunities)").fetchall()
+        }
+        if "organization" not in existing:
+            conn.execute(
+                "ALTER TABLE seen_opportunities ADD COLUMN organization TEXT NOT NULL DEFAULT ''"
+            )
+        if "description_snippet" not in existing:
+            conn.execute(
+                "ALTER TABLE seen_opportunities ADD COLUMN description_snippet TEXT NOT NULL DEFAULT ''"
             )
 
     def is_seen(self, opportunity: Opportunity) -> bool:
@@ -86,6 +109,25 @@ class SeenOpportunityStore:
                 unseen.append(opp)
         return unseen, skipped
 
+    def list_fingerprints(self) -> list[OpportunityFingerprint]:
+        """Return stored title/organization/description fingerprints for twin detection."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT canonical_key, title, organization, description_snippet
+                FROM seen_opportunities
+                """
+            ).fetchall()
+        return [
+            OpportunityFingerprint(
+                canonical_key=str(row[0]),
+                title=str(row[1]),
+                organization=str(row[2] or ""),
+                description_snippet=str(row[3] or ""),
+            )
+            for row in rows
+        ]
+
     def mark_seen(
         self,
         opportunity: Opportunity,
@@ -93,10 +135,11 @@ class SeenOpportunityStore:
         fit_score: int | None = None,
         decision: str = "",
     ) -> None:
-        """Insert or update an opportunity record after evaluation."""
+        """Insert or update an opportunity record (pass, reject, prefiltered, or duplicate)."""
         now = datetime.now(timezone.utc).isoformat()
         normalized_url = normalize_opportunity_url(opportunity.apply_url)
         canonical_key = normalized_url or opportunity.id
+        snippet = normalize_description_snippet(opportunity.opportunity_description)
 
         with self._connect() as conn:
             conn.execute(
@@ -107,13 +150,23 @@ class SeenOpportunityStore:
                     normalized_url,
                     source_name,
                     title,
+                    organization,
+                    description_snippet,
                     first_seen_at,
                     last_seen_at,
                     last_fit_score,
                     last_decision
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(canonical_key) DO UPDATE SET
+                    organization = CASE
+                        WHEN excluded.organization != '' THEN excluded.organization
+                        ELSE seen_opportunities.organization
+                    END,
+                    description_snippet = CASE
+                        WHEN excluded.description_snippet != '' THEN excluded.description_snippet
+                        ELSE seen_opportunities.description_snippet
+                    END,
                     last_seen_at = excluded.last_seen_at,
                     last_fit_score = COALESCE(excluded.last_fit_score, seen_opportunities.last_fit_score),
                     last_decision = CASE
@@ -127,6 +180,8 @@ class SeenOpportunityStore:
                     normalized_url,
                     opportunity.source_name,
                     opportunity.title,
+                    opportunity.organization,
+                    snippet,
                     now,
                     now,
                     fit_score,

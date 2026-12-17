@@ -12,6 +12,7 @@ from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
+from src.discovery.deduplicator import NearDuplicateDetector
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import EvaluationError, OpportunityEvaluator, passes_application_gate
 from src.models import CandidateContext, Opportunity
@@ -44,6 +45,7 @@ class RunStats:
     unprocessed: int
     stop_reason: str
     prefiltered: int = 0
+    duplicates: int = 0
 
 
 class ApplicationRunner:
@@ -94,9 +96,17 @@ class ApplicationRunner:
         rejected = 0
         failed = 0
         prefiltered = 0
+        duplicates = 0
         attempts = 0
         consumed = 0
         stop_reason = "Exhausted all available opportunities."
+
+        initial_fps = (
+            self._seen_store.list_fingerprints()
+            if (self._seen_store is not None and not self._config.ignore_seen)
+            else ()
+        )
+        twin_detector = NearDuplicateDetector(initial_fingerprints=initial_fps)
 
         for idx, opportunity in enumerate(opportunities, start=1):
             if qualified >= target_matches:
@@ -110,6 +120,50 @@ class ApplicationRunner:
                 break
 
             consumed += 1
+
+            # 1. Early normalized URL / ID check against persistent DB before any processing.
+            if (
+                self._seen_store is not None
+                and not self._config.ignore_seen
+                and self._seen_store.is_seen(opportunity)
+            ):
+                duplicates += 1
+                logger.info(
+                    "Skipping already-seen URL/ID '%s' (%s).",
+                    opportunity.title,
+                    opportunity.apply_url,
+                )
+                print(
+                    f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                    "(reason=already seen URL/ID in database)"
+                )
+                continue
+
+            # 2. Near-duplicate ("twin") check against DB fingerprints and earlier items in batch.
+            dup_match = twin_detector.find_duplicate(opportunity)
+            if dup_match.is_duplicate:
+                duplicates += 1
+                logger.info(
+                    "Skipping near-duplicate '%s' (%s): %s",
+                    opportunity.title,
+                    opportunity.organization,
+                    dup_match.reason,
+                )
+                print(
+                    f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                    f"(reason={dup_match.reason})"
+                )
+                if self._seen_store is not None:
+                    self._seen_store.mark_seen(
+                        opportunity,
+                        fit_score=None,
+                        decision="duplicate",
+                    )
+                continue
+
+            twin_detector.remember(opportunity)
+
+            # 3. Deterministic local pre-filter (languages, locations, non-coding roles).
             if self._prefilter is not None:
                 decision = self._prefilter.evaluate(opportunity)
                 if not decision.allowed:
@@ -124,6 +178,12 @@ class ApplicationRunner:
                         f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
                         f"(reason={decision.reason})"
                     )
+                    if self._seen_store is not None:
+                        self._seen_store.mark_seen(
+                            opportunity,
+                            fit_score=None,
+                            decision="prefiltered",
+                        )
                     continue
 
             print(f"\n{'=' * 72}")
@@ -177,6 +237,7 @@ class ApplicationRunner:
             unprocessed=max(0, total - consumed),
             stop_reason=stop_reason,
             prefiltered=prefiltered,
+            duplicates=duplicates,
         )
         self._last_run_stats = stats
         _print_run_summary(stats)
@@ -195,12 +256,12 @@ class ApplicationRunner:
             min_score=self._config.min_score,
         )
         passed_gate = passes_application_gate(evaluation, self._config.min_score)
-        if self._seen_store is not None and passed_gate:
-            # Persist only qualified opportunities (should_apply=True & fit_score >= min_score).
+        if self._seen_store is not None:
+            # Persist both pass and reject decisions so evaluated listings are not re-evaluated.
             self._seen_store.mark_seen(
                 opportunity,
                 fit_score=evaluation.fit_score,
-                decision="pass",
+                decision="pass" if passed_gate else "reject",
             )
         _print_evaluation_report(evaluation, min_score=self._config.min_score)
 
@@ -405,12 +466,13 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r evaluated=%d qualified=%d rejected=%d prefiltered=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r evaluated=%d qualified=%d rejected=%d prefiltered=%d duplicates=%d failed=%d unprocessed=%d",
         stats.stop_reason,
         stats.evaluated,
         stats.qualified,
         stats.rejected,
         stats.prefiltered,
+        stats.duplicates,
         stats.failed,
         stats.unprocessed,
     )
@@ -420,7 +482,7 @@ def _print_run_summary(stats: RunStats) -> None:
     print(
         f"Evaluated   : {stats.evaluated} "
         f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
-        f"Pre-filtered: {stats.prefiltered} | Errors: {stats.failed} | "
-        f"Unprocessed: {stats.unprocessed})"
+        f"Pre-filtered: {stats.prefiltered} | Duplicates: {stats.duplicates} | "
+        f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
     )
     print(f"{'=' * 72}")

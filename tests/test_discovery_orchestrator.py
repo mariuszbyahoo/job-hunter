@@ -546,6 +546,48 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
         # 3 queries => 2 inter-query pacing sleeps of 1.5s each.
         self.assertEqual(sleeps, [1.5, 1.5])
 
+    def test_orchestrator_deduplicates_near_duplicate_twins_across_providers_and_db(self) -> None:
+        ctx = _sample_context()
+        opp_a = Opportunity(
+            id="arb_1",
+            title="Senior Applied AI Engineer (m/w/d)",
+            organization="Artefact",
+            apply_url="https://arbeitnow.com/view/artefact-1",
+            opportunity_description="Build production AI systems in Python.",
+            source_name="arbeitnow",
+        )
+        opp_b_twin = Opportunity(
+            id="arb_2",
+            title="Senior Applied AI Engineer (w/m/d)",
+            organization="Artefactlinkedin",
+            apply_url="https://arbeitnow.com/view/artefactlinkedin-2",
+            opportunity_description="Build production AI systems in Python.",
+            source_name="remotive",
+        )
+        opp_distinct = Opportunity(
+            id="rem_3",
+            title="Freelance Stripe Webhook Developer",
+            organization="CloudCo",
+            apply_url="https://remotive.com/jobs/3",
+            opportunity_description="Implement Stripe webhook sync in Python and PostgreSQL.",
+            source_name="remotive",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            discovery = OpportunityDiscovery(
+                providers=[
+                    _StaticProvider("arbeitnow", [opp_a]),
+                    _StaticProvider("remotive", [opp_b_twin, opp_distinct]),
+                ],
+                seen_store=store,
+                max_results=10,
+            )
+            result = discovery.discover(ctx)
+
+            self.assertEqual([o.id for o in result.opportunities], ["arb_1", "rem_3"])
+            self.assertEqual(result.duplicate_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

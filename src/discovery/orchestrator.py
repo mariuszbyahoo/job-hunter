@@ -16,6 +16,7 @@ from src.discovery.base import (
     OpportunityProvider,
     normalize_opportunity_url,
 )
+from src.discovery.deduplicator import NearDuplicateDetector
 from src.discovery.search_provider import WebSearchProvider
 from src.discovery.store import SeenOpportunityStore
 from src.models import CandidateContext, Opportunity
@@ -111,6 +112,14 @@ class OpportunityDiscovery:
         seen_keys_in_run: set[str] = set()
         deduped: list[Opportunity] = []
         duplicate_count = 0
+        skipped_seen_count = 0
+
+        initial_fps = (
+            self._seen_store.list_fingerprints()
+            if (self._seen_store is not None and not self._ignore_seen)
+            else ()
+        )
+        twin_detector = NearDuplicateDetector(initial_fingerprints=initial_fps)
 
         for opp in interleaved:
             url_key = normalize_opportunity_url(opp.apply_url)
@@ -122,11 +131,24 @@ class OpportunityDiscovery:
                 seen_keys_in_run.add(url_key)
             if id_key:
                 seen_keys_in_run.add(id_key)
-            deduped.append(opp)
 
-        skipped_seen_count = 0
-        if self._seen_store is not None and not self._ignore_seen:
-            deduped, skipped_seen_count = self._seen_store.filter_unseen(deduped)
+            if self._seen_store is not None and not self._ignore_seen and self._seen_store.is_seen(opp):
+                skipped_seen_count += 1
+                continue
+
+            dup_match = twin_detector.find_duplicate(opp)
+            if dup_match.is_duplicate:
+                duplicate_count += 1
+                logger.info(
+                    "Skipping near-duplicate '%s' (%s): %s",
+                    opp.title,
+                    opp.organization,
+                    dup_match.reason,
+                )
+                continue
+
+            twin_detector.remember(opp)
+            deduped.append(opp)
 
         capped = deduped[: self._max_results]
         return DiscoveryResult(

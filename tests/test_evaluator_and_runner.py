@@ -278,15 +278,16 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.prefiltered, 2)
             self.assertEqual(runner.last_run_stats.evaluated, 1)
             self.assertEqual(runner.last_run_stats.qualified, 1)
-            # Only qualified (should_apply=True) opportunities are persisted in SQLite.
-            self.assertFalse(store.is_seen(german_opp))
-            self.assertFalse(store.is_seen(pm_opp))
+            # Pre-filtered AND qualified items are persisted so they are skipped on future runs.
+            self.assertTrue(store.is_seen(german_opp))
+            self.assertTrue(store.is_seen(pm_opp))
             self.assertTrue(store.is_seen(good_opp))
-            self.assertEqual(store.count(), 1)
+            self.assertEqual(store.count(), 3)
 
-    def test_runner_persists_only_qualified_opportunities_in_seen_store(self) -> None:
+    def test_runner_persists_pass_reject_and_prefiltered_but_leaves_errors_unseen(self) -> None:
         opp_pass = _make_opportunity("opp_pass", "https://example.com/pass", "Senior .NET Engineer")
         opp_reject = _make_opportunity("opp_reject", "https://example.com/reject", "Java Engineer")
+        opp_prefilter = _make_opportunity("opp_pf", "https://example.com/pf", "Product Manager")
         opp_error = _make_opportunity("opp_error", "https://example.com/error", "Python Engineer")
 
         eval_map: dict[str, OpportunityEvaluation | Exception] = {
@@ -302,6 +303,7 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
                 should_apply=False,
                 summary="Weak stack match.",
             ),
+            "opp_pf": AssertionError("Pre-filtered listing must not hit Gemini"),
             "opp_error": EvaluationError("503 UNAVAILABLE"),
         }
 
@@ -322,16 +324,105 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
                 executor=None,  # type: ignore[arg-type]
                 notifier=_StubNotifier(),
                 seen_store=store,
+                prefilter=OpportunityPreFilter(PreFilterConfig()),
             )
             runner.run_all(
-                [opp_pass, opp_reject, opp_error],
+                [opp_pass, opp_reject, opp_prefilter, opp_error],
                 candidate_context=CandidateContext(profile=None, resume_text=".NET and Python"),
             )
 
             self.assertTrue(store.is_seen(opp_pass))
-            self.assertFalse(store.is_seen(opp_reject))
+            self.assertTrue(store.is_seen(opp_reject))
+            self.assertTrue(store.is_seen(opp_prefilter))
             self.assertFalse(store.is_seen(opp_error))
-            self.assertEqual(store.count(), 1)
+            self.assertEqual(store.count(), 3)
+
+    def test_runner_skips_seen_normalized_url_and_near_duplicate_twins_before_evaluation(
+        self,
+    ) -> None:
+        already_in_db = Opportunity(
+            id="db_1",
+            title="Senior Applied AI Engineer (m/w/d)",
+            organization="Artefact",
+            apply_url="https://arbeitnow.com/view/artefact-1",
+            opportunity_description="Build production AI systems in Python.",
+            source_name="arbeitnow",
+        )
+        same_url_with_utm = Opportunity(
+            id="new_id_same_url",
+            title="Senior Applied AI Engineer",
+            organization="Artefact",
+            apply_url="https://arbeitnow.com/view/artefact-1/?utm_source=feed&ref=abc",
+            opportunity_description="Build production AI systems in Python.",
+            source_name="arbeitnow",
+        )
+        twin_from_db = Opportunity(
+            id="arb_twin_1",
+            title="Senior Applied AI Engineer (w/m/d)",
+            organization="Artefactlinkedin",
+            apply_url="https://arbeitnow.com/view/artefactlinkedin-2",
+            opportunity_description="Build production AI systems in Python.",
+            source_name="arbeitnow",
+        )
+        fresh_1 = Opportunity(
+            id="fresh_1",
+            title="Senior .NET Backend Engineer",
+            organization="Northstar GmbH",
+            apply_url="https://example.com/jobs/dotnet-1",
+            opportunity_description="Build ASP.NET Core Web APIs and PostgreSQL services.",
+            source_name="remotive",
+        )
+        twin_in_same_batch = Opportunity(
+            id="fresh_2",
+            title="Senior .NET Backend Engineer (Remote)",
+            organization="Northstarlinkedin",
+            apply_url="https://example.com/jobs/dotnet-2",
+            opportunity_description="Build ASP.NET Core Web APIs and PostgreSQL services.",
+            source_name="arbeitnow",
+        )
+
+        eval_map: dict[str, OpportunityEvaluation | Exception] = {
+            "new_id_same_url": AssertionError("Already-seen normalized URL must be skipped"),
+            "arb_twin_1": AssertionError("Twin of DB record must be skipped"),
+            "fresh_1": OpportunityEvaluation(
+                fit_score=86,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Great fit.",
+            ),
+            "fresh_2": AssertionError("Twin within same batch must be skipped"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            store.mark_seen(already_in_db, fit_score=None, decision="prefiltered")
+
+            config = AppConfig(
+                gemini_api_key="test-key",
+                min_score=70,
+                target_matches=10,
+                max_evaluations=10,
+                evaluate_only=True,
+            )
+            runner = ApplicationRunner(
+                config=config,
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=None,  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                seen_store=store,
+            )
+            summaries = runner.run_all(
+                [same_url_with_utm, twin_from_db, fresh_1, twin_in_same_batch],
+                candidate_context=CandidateContext(profile=None, resume_text=".NET and Python"),
+            )
+
+            self.assertEqual([s.opportunity.id for s in summaries], ["fresh_1"])
+            assert runner.last_run_stats is not None
+            self.assertEqual(runner.last_run_stats.duplicates, 3)
+            self.assertEqual(runner.last_run_stats.evaluated, 1)
+            self.assertEqual(runner.last_run_stats.qualified, 1)
 
     def test_runner_continues_after_evaluation_error_without_marking_failed_item_seen(
         self,
@@ -631,9 +722,9 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.rejected, 1)
             self.assertEqual(runner.last_run_stats.unprocessed, 3)
             self.assertTrue(store.is_seen(opportunities[0]))
-            self.assertFalse(store.is_seen(opportunities[1]))
+            self.assertTrue(store.is_seen(opportunities[1]))
             self.assertTrue(store.is_seen(opportunities[2]))
-            self.assertEqual(store.count(), 2)
+            self.assertEqual(store.count(), 3)
             # Unprocessed opportunities stay unseen for the next run.
             self.assertFalse(store.is_seen(opportunities[3]))
 
@@ -685,11 +776,11 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.failed, 1)
             self.assertEqual(runner.last_run_stats.unprocessed, 2)
             self.assertIn("safety cap", runner.last_run_stats.stop_reason.lower())
-            self.assertFalse(store.is_seen(opportunities[0]))  # rejected item not stored
-            self.assertFalse(store.is_seen(opportunities[1]))  # errored item not stored
-            self.assertFalse(store.is_seen(opportunities[2]))  # rejected item not stored
-            self.assertFalse(store.is_seen(opportunities[3]))  # unreached item not stored
-            self.assertEqual(store.count(), 0)
+            self.assertTrue(store.is_seen(opportunities[0]))   # rejected item persisted
+            self.assertFalse(store.is_seen(opportunities[1]))  # errored item left unseen for retry
+            self.assertTrue(store.is_seen(opportunities[2]))   # rejected item persisted
+            self.assertFalse(store.is_seen(opportunities[3]))  # unreached item left unseen
+            self.assertEqual(store.count(), 2)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from src.browser.page_status import detect_expired_or_missing_listing, normalize_page_text
+from src.browser.page_status import (
+    detect_expired_or_missing_listing,
+    detect_us_only_restriction,
+    normalize_page_text,
+)
 from src.config import AppConfig
 from src.discovery.store import SeenOpportunityStore
 from src.models import CandidateContext, ControlMetadata, Opportunity
@@ -497,6 +501,195 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
             self.assertEqual(planner_steps["count"], 1)
             self.assertEqual(store.get_decision(opp), "needs_verification")
             self.assertTrue(expired_ats_tab.closed)
+
+    def test_detect_us_only_restriction_contract(self) -> None:
+        cases = [
+            (
+                "webstaurantstore",
+                _make_page(
+                    title="Software Developer",
+                    body_text=(
+                        "Legal residents of one of the following states: (AK, AL, ...). "
+                        "H-1B Visa Sponsorship Not Available, W2 only."
+                    ),
+                ),
+                True,
+            ),
+            (
+                "w2_contract",
+                _make_page(title="Backend", body_text="This is a W-2 only / W2 contract position."),
+                True,
+            ),
+            (
+                "must_reside_us",
+                _make_page(title="Engineer", body_text="Applicants must reside in the United States."),
+                True,
+            ),
+            (
+                "remote_eu_poland_philippines",
+                _make_page(
+                    title="Remote Engineer",
+                    body_text="Remote role open to candidates in EU, Poland, Philippines, or global.",
+                ),
+                False,
+            ),
+            ("empty_body", _make_page(title="", body_text=""), False),
+            ("invalid_none_page", None, False),
+        ]
+        for label, page, should_detect in cases:
+            with self.subTest(case=label):
+                reason = detect_us_only_restriction(page)
+                if should_detect:
+                    self.assertIsNotNone(reason, f"Expected US-only detection for {label}")
+                else:
+                    self.assertIsNone(reason, f"Unexpected US-only detection for {label}: {reason}")
+
+    def test_runner_auto_closes_us_only_listing_on_initial_load_and_tab_switch(self) -> None:
+        opp = Opportunity(
+            id="opp_us_only_tab",
+            title="Senior .NET Developer",
+            organization="WebstaurantStore",
+            apply_url="https://board.example.com/jobs/us-only",
+            opportunity_description="Remote engineer",
+            opportunity_type_hint="software_engineer",
+            source_name="web_search",
+        )
+        passing_eval = OpportunityEvaluation(
+            opportunity_type="software_engineer",
+            fit_score=85,
+            should_apply=True,
+            summary="Strong fit.",
+        )
+        apply_ctrl = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url="https://board.example.com/jobs/us-only",
+            tag="a",
+            role="",
+            control_type="link",
+            name="",
+            element_id="",
+            label="Apply on company site",
+            placeholder="",
+            required=False,
+            current_value="Apply on company site",
+        )
+
+        for scenario in ("initial_load", "post_navigation"):
+            with self.subTest(scenario=scenario):
+                class _ClosablePage:
+                    def __init__(self, url: str, body: str) -> None:
+                        self.url = url
+                        self._body = body
+                        self.closed = False
+
+                    def goto(self, _u: str, **_kw):
+                        return SimpleNamespace(status=200)
+
+                    def wait_for_timeout(self, _ms: int) -> None:
+                        pass
+
+                    def title(self) -> str:
+                        return "Senior .NET Developer"
+
+                    def content(self) -> str:
+                        return f"<html><body>{self._body}</body></html>"
+
+                    def locator(self, _s: str):
+                        body = self._body
+                        return SimpleNamespace(inner_text=lambda: body)
+
+                    def screenshot(self, **_kw) -> bytes:
+                        return b"png"
+
+                    def is_closed(self) -> bool:
+                        return self.closed
+
+                    def close(self) -> None:
+                        self.closed = True
+
+                if scenario == "initial_load":
+                    initial_page = _ClosablePage(
+                        opp.apply_url,
+                        "Legal residents of one of the following states: (AK, AL). H-1B Visa Sponsorship Not Available, W2 only.",
+                    )
+                    pages = [initial_page]
+                    expected_planner_calls = 0
+                else:
+                    initial_page = _ClosablePage(opp.apply_url, "Click Apply to continue.")
+                    ats_page = _ClosablePage(
+                        "https://ats.example.com/apply",
+                        "Must be authorized to work in the U.S. without sponsorship.",
+                    )
+                    pages = [initial_page]
+                    expected_planner_calls = 1
+
+                fake_ctx = SimpleNamespace(pages=pages, new_page=lambda: pages[0], close=lambda: None)
+
+                class _PWCM:
+                    def __enter__(self):
+                        return SimpleNamespace(
+                            chromium=SimpleNamespace(launch_persistent_context=lambda **_kw: fake_ctx)
+                        )
+
+                    def __exit__(self, *_a):
+                        return False
+
+                planner_calls = {"count": 0}
+
+                def _plan_step(**_kw):
+                    planner_calls["count"] += 1
+                    return StepPlan(
+                        actions=[FormAction(field_id="f_0", action="click", reasoning="Open ATS")],
+                        status_message="Clicking Apply",
+                    )
+
+                class _OpeningExecutor:
+                    active_page = None
+
+                    def execute(self, **_kw):
+                        if scenario == "post_navigation":
+                            pages.append(ats_page)
+                            self.active_page = ats_page
+                        return SimpleNamespace(
+                            should_stop=False,
+                            reason="Clicked",
+                            executed_actions=("click(f_0)",),
+                            guardrail_triggered=False,
+                            filled_fields_delta=0,
+                        )
+
+                with tempfile.TemporaryDirectory() as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    store = SeenOpportunityStore(tmp_path / "seen.db")
+                    runner = ApplicationRunner(
+                        config=AppConfig(
+                            gemini_api_key="test-key",
+                            chrome_profile_dir=tmp_path / "chrome",
+                            evaluate_only=False,
+                            max_steps=4,
+                        ),
+                        evaluator=SimpleNamespace(evaluate=lambda **_kw: passing_eval),  # type: ignore[arg-type]
+                        planner=SimpleNamespace(plan_step=_plan_step),  # type: ignore[arg-type]
+                        inspector=SimpleNamespace(collect_controls=lambda p: ([apply_ctrl], {0: p})),  # type: ignore[arg-type]
+                        executor=_OpeningExecutor(),  # type: ignore[arg-type]
+                        notifier=SimpleNamespace(notify=lambda _t, _m: True),  # type: ignore[arg-type]
+                        seen_store=store,
+                        input_fn=lambda _p: "",
+                    )
+                    with mock.patch("src.runner.sync_playwright", return_value=_PWCM()):
+                        summary = runner.run_single(
+                            opportunity=opp,
+                            candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                            keep_browser_open=True,
+                        )
+
+                    self.assertFalse(summary.needs_verification)
+                    self.assertEqual(planner_calls["count"], expected_planner_calls)
+                    self.assertEqual(store.get_decision(opp), "reject")
+                    self.assertEqual(runner._open_handoff_tabs, 0)
+                    for tracked_page in pages:
+                        self.assertTrue(tracked_page.closed)
 
 
 if __name__ == "__main__":

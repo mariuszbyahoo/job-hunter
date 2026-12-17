@@ -278,6 +278,97 @@ class TestOpportunityPreFilter(unittest.TestCase):
         self.assertFalse(pf.evaluate(_make_opp(compensation="$6,000 USD/month")).allowed)
         self.assertTrue(pf.evaluate(_make_opp(compensation="$8,500 USD/month")).allowed)
 
+    def test_filters_us_only_w2_only_and_no_visa_sponsorship_contract(self) -> None:
+        blocked_cases = [
+            (
+                "webstaurantstore exact wording",
+                _make_opp(
+                    location="Remote",
+                    description=(
+                        "Legal residents of one of the following states: (AK, AL, AR, AZ). "
+                        "H-1B Visa Sponsorship Not Available, W2 only."
+                    ),
+                ),
+            ),
+            ("w2 only", _make_opp(location="Remote", description="6-month W2 only contract.")),
+            ("w-2 only", _make_opp(location="Remote", description="Position is W-2 only.")),
+            ("w2 contract", _make_opp(location="Remote", description="Long-term W2 contract role.")),
+            ("no visa sponsorship", _make_opp(location="Remote", description="No visa sponsorship.")),
+            (
+                "visa sponsorship not available",
+                _make_opp(location="Remote", description="Visa sponsorship not available for this role."),
+            ),
+            (
+                "sponsorship is not available",
+                _make_opp(location="Remote", description="Work visa sponsorship is not available."),
+            ),
+            (
+                "without sponsorship",
+                _make_opp(location="Remote", description="Must work without sponsorship."),
+            ),
+            (
+                "not able to sponsor",
+                _make_opp(location="Remote", description="We are not able to sponsor visas."),
+            ),
+            (
+                "must reside in the united states",
+                _make_opp(location="Remote", description="Applicants must reside in the United States."),
+            ),
+            (
+                "must be authorized to work in the u.s.",
+                _make_opp(location="Remote", description="You must be authorized to work in the U.S."),
+            ),
+            (
+                "must be located in the united states",
+                _make_opp(location="Remote", description="Candidate must be located in the United States."),
+            ),
+            (
+                "authorized to work in the us without",
+                _make_opp(location="Remote", description="Must be authorized to work in the US without restriction."),
+            ),
+        ]
+        for label, opp in blocked_cases:
+            with self.subTest(case=label):
+                decision = self.prefilter.evaluate(opp)
+                self.assertFalse(decision.allowed, f"Expected prefilter to block: {label}")
+                self.assertEqual(decision.category, "location")
+
+        allowed_cases = [
+            ("remote eu", _make_opp(location="Remote (EU)", description="Python/React backend engineer.")),
+            ("remote poland", _make_opp(location="Poland (Remote)", description="B2B contract in Poland.")),
+            (
+                "remote philippines",
+                _make_opp(location="Remote (Philippines / Global)", description="Distributed engineering team."),
+            ),
+            (
+                "global remote",
+                _make_opp(location="Worldwide / Global Remote", description="Work from anywhere."),
+            ),
+            ("empty description", _make_opp(location="Remote", description="")),
+        ]
+        for label, opp in allowed_cases:
+            with self.subTest(case=label):
+                decision = self.prefilter.evaluate(opp)
+                self.assertTrue(decision.allowed, f"Unexpectedly blocked {label}: {decision.reason}")
+
+        us_ctx = CandidateContext(
+            profile=CandidateProfile(
+                full_name="Sam",
+                email="sam@example.com",
+                work_authorization="US Citizen",
+            ),
+            resume_text="",
+        )
+        us_pf = OpportunityPreFilter(PreFilterConfig.from_candidate_context(us_ctx))
+        with self.subTest(case="allow_us_only_guardrail"):
+            decision = us_pf.evaluate(
+                _make_opp(
+                    location="Remote",
+                    description="H-1B Visa Sponsorship Not Available, W2 only.",
+                )
+            )
+            self.assertTrue(decision.allowed)
+
 
 if __name__ == "__main__":
     unittest.main()

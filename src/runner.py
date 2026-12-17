@@ -13,7 +13,7 @@ from playwright.sync_api import sync_playwright
 from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
-from src.browser.page_status import detect_expired_or_missing_listing
+from src.browser.page_status import detect_expired_or_missing_listing, detect_us_only_restriction
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
 from src.discovery.base import normalize_opportunity_url
 from src.discovery.deduplicator import NearDuplicateDetector
@@ -481,6 +481,7 @@ class ApplicationRunner:
         stop_reason = f"Reached max_steps ({self._config.max_steps}); ready for manual review."
         is_challenge = False
         is_dead_listing = False
+        is_location_restricted = False
 
         context = self._ensure_browser_context()
         try:
@@ -499,9 +500,19 @@ class ApplicationRunner:
                     page_url=getattr(page, "url", "") or opportunity.apply_url,
                     dead_reason=dead_reason,
                 )
+            else:
+                restriction_reason = detect_us_only_restriction(page)
+                if restriction_reason is not None:
+                    is_location_restricted = True
+                    stop_reason = self._record_location_skip(
+                        opportunity=opportunity,
+                        evaluation=evaluation,
+                        page_url=getattr(page, "url", "") or opportunity.apply_url,
+                        restriction_reason=restriction_reason,
+                    )
 
             for step_num in range(1, self._config.max_steps + 1):
-                if is_dead_listing:
+                if is_dead_listing or is_location_restricted:
                     break
 
                 challenge_reason = detect_bot_challenge(page)
@@ -602,15 +613,28 @@ class ApplicationRunner:
                             dead_reason=post_nav_dead,
                         )
                         break
+                    post_nav_restriction = detect_us_only_restriction(page)
+                    if post_nav_restriction is not None:
+                        is_location_restricted = True
+                        stop_reason = self._record_location_skip(
+                            opportunity=opportunity,
+                            evaluation=evaluation,
+                            page_url=getattr(page, "url", "") or opportunity.apply_url,
+                            restriction_reason=post_nav_restriction,
+                        )
+                        break
 
                 if result.should_stop:
                     stop_reason = result.reason
                     break
 
-            if is_dead_listing:
+            if is_dead_listing or is_location_restricted:
                 for dead_tab in reversed(session_pages):
                     _safe_close_page(dead_tab)
-                print("[TAB CLOSED] Closed expired/404 listing tab automatically.")
+                closed_label = (
+                    "US-only/restricted" if is_location_restricted else "expired/404"
+                )
+                print(f"[TAB CLOSED] Closed {closed_label} listing tab automatically.")
             else:
                 self._open_handoff_tabs += 1
                 self._handoff_to_user(
@@ -651,6 +675,30 @@ class ApplicationRunner:
         )
         print(f"\n[NEEDS VERIFICATION] {opportunity.title} — {page_url} (reason={dead_reason})")
         return f"Expired or missing listing ({dead_reason}); marked as needs_verification."
+
+    def _record_location_skip(
+        self,
+        *,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        page_url: str,
+        restriction_reason: str,
+    ) -> str:
+        """Persist ``decision='reject'`` and log a concise US-only/work-authorization skip."""
+        if self._seen_store is not None:
+            self._seen_store.mark_seen(
+                opportunity,
+                fit_score=evaluation.fit_score,
+                decision="reject",
+            )
+        logger.warning(
+            "Location/work-authorization skip '%s' (%s): %s",
+            opportunity.title,
+            page_url,
+            restriction_reason,
+        )
+        print(f"\n[LOCATION SKIP] {opportunity.title} — {page_url} (reason={restriction_reason})")
+        return f"US-only/work-authorization restricted ({restriction_reason}); marked as reject."
 
     def _handoff_to_user(
         self,

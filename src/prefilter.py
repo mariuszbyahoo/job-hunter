@@ -61,15 +61,27 @@ _OTHER_LANGUAGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("italian", re.compile(r"\b(?:fluent|native)\s+(?:in\s+)?italian\b|\bitalian\s+fluency\b")),
 )
 
+US_WORK_AUTH_RESTRICTION_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bw-?2\s+(?:only|contract)\b"),
+    re.compile(r"\bno\s+visa\s+sponsorship\b"),
+    re.compile(r"\b(?:h-?1b\s+)?(?:visa\s+)?sponsorship\s+(?:is\s+)?not\s+available\b"),
+    re.compile(r"\bwithout\s+(?:visa\s+)?sponsorship\b"),
+    re.compile(r"\bnot\s+able\s+to\s+sponsor\b"),
+    re.compile(r"\blegal\s+residents?\s+of\s+one\s+of\s+the\s+following\s+states\b"),
+    re.compile(r"\bmust\s+(?:be\s+located|reside|live)\s+in\s+(?:the\s+)?(?:us|u\.s\.|usa|united\s+states)\b"),
+    re.compile(
+        r"\b(?:must\s+be\s+)?authorized\s+to\s+work\s+in\s+(?:the\s+)?(?:united\s+states|usa|u\.s\.?|us)(?=\s|$|[.,;:])"
+    ),
+)
+
 _US_CANADA_RESTRICTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:us|u\.s\.|usa|united\s+states)\s+only\b"),
-    re.compile(r"\bmust\s+(?:be\s+located|reside|live)\s+in\s+(?:the\s+)?(?:us|u\.s\.|usa|united\s+states)\b"),
     re.compile(r"\bbased\s+in\s+the\s+united\s+states\b"),
     re.compile(r"\b(?:us|u\.s\.)\s+citizenship?\b|\b(?:us|u\.s\.)\s+citizen\b"),
     re.compile(r"\b(?:active\s+)?(?:secret|top\s+secret|ts/sci|dod)?\s*security\s+clearance\b"),
     re.compile(r"\bcanada\s+only\b|\bmust\s+(?:be\s+located|reside)\s+in\s+canada\b"),
     re.compile(r"\bnorth\s+america\s+only\b"),
-)
+) + US_WORK_AUTH_RESTRICTION_PATTERNS
 
 _STRICT_US_CANADA_LOCATION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^\s*(?:usa?|u\.s\.a?\.?|united\s+states|canada)(?:\s+only)?\s*$"),

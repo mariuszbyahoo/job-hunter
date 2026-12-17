@@ -6,6 +6,8 @@ import html
 import re
 import unicodedata
 
+from src.prefilter import US_WORK_AUTH_RESTRICTION_PATTERNS
+
 DEAD_HTTP_STATUS_CODES: frozenset[int] = frozenset({404, 410})
 
 _EXPIRED_ENGLISH_PHRASES: tuple[str, ...] = (
@@ -147,4 +149,19 @@ def detect_expired_or_missing_listing(
     if norm_body and len(norm_body) <= 400 and re.match(r"^404(?:\b|$)", norm_body):
         return "short 404 error page detected"
 
+    return None
+
+
+def detect_us_only_restriction(page: object) -> str | None:
+    """Return a concise reason if ``page`` visible body text shows US-only/W2-only/no-sponsorship rules."""
+    if page is None:
+        return None
+    body_raw = extract_visible_body_text(page)
+    norm_body = normalize_page_text(body_raw)
+    if not norm_body:
+        return None
+    for pattern in US_WORK_AUTH_RESTRICTION_PATTERNS:
+        match = pattern.search(norm_body)
+        if match is not None:
+            return f"US-only/work-authorization restriction matched ({match.group(0)!r})"
     return None

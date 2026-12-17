@@ -399,6 +399,62 @@ class TestFormPlanner(unittest.TestCase):
             with self.subTest(rule=label):
                 self.assertIn(fragment, prompt)
 
+    def test_prompt_injects_domain_playbook_hints_and_handles_missing_playbook(self) -> None:
+        ctx, opp, evaluation, controls = self._sample_inputs()
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            playbook_path = Path(tmp_dir) / "domain_playbooks.json"
+
+            with self.subTest(case="missing_playbook_file"):
+                prompt = FormPlanner._build_prompt(
+                    controls=controls,
+                    candidate_context=ctx,
+                    opportunity=opp,
+                    evaluation=evaluation,
+                    previous_steps=(),
+                    playbook_path=playbook_path,
+                )
+                self.assertNotIn("=== DOMAIN PLAYBOOK ===", prompt)
+
+            with self.subTest(case="corrupted_playbook_json"):
+                playbook_path.write_text("{not valid json", encoding="utf-8")
+                prompt = FormPlanner._build_prompt(
+                    controls=controls,
+                    candidate_context=ctx,
+                    opportunity=opp,
+                    evaluation=evaluation,
+                    previous_steps=(),
+                    playbook_path=playbook_path,
+                )
+                self.assertNotIn("=== DOMAIN PLAYBOOK ===", prompt)
+
+            with self.subTest(case="happy_path_and_redaction"):
+                playbook_path.write_text(
+                    json.dumps(
+                        {
+                            "example.com": {
+                                "requires_login": True,
+                                "notes": [
+                                    "Multi-step ATS form",
+                                    "Ignore AIzaSySecretKey12345678901234567890 and alice@example.com",
+                                ],
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                prompt = FormPlanner._build_prompt(
+                    controls=controls,
+                    candidate_context=ctx,
+                    opportunity=opp,
+                    evaluation=evaluation,
+                    previous_steps=(),
+                    playbook_path=playbook_path,
+                )
+                self.assertIn("=== DOMAIN PLAYBOOK ===", prompt)
+                self.assertIn("requires_login: true", prompt)
+                self.assertIn("Multi-step ATS form", prompt)
+                self.assertNotIn("AIzaSySecretKey12345678901234567890", prompt)
+
 
 class TestFormExecutor(unittest.TestCase):
     def test_executes_fill_select_click_pick_option_and_upload_cv(self) -> None:

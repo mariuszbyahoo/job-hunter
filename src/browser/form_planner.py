@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Sequence
+from pathlib import Path
 
 from google import genai
 from google.genai import types
@@ -11,6 +13,13 @@ from google.genai import types
 from src.config import DEFAULT_GEMINI_MODEL, DEFAULT_PLANNER_TEMPERATURE
 from src.models import CandidateContext, ControlMetadata, Opportunity
 from src.schemas import OpportunityEvaluation, StepPlan
+from src.vault import normalize_domain
+
+_DEFAULT_PLAYBOOK_PATH = Path(".cache/domain_playbooks.json")
+_SECRET_NOTE_RE = re.compile(
+    r"(?:AIza[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,}|Bearer\s+\S+|password\s*[=:]\s*\S+)",
+    re.IGNORECASE,
+)
 
 _PLANNER_SYSTEM_INSTRUCTION = """You are a careful, truthful semi-automated form-filling assistant for Software Engineer applications and freelance coding gig proposals.
 
@@ -109,6 +118,7 @@ class FormPlanner:
         previous_steps: Sequence[str],
         filled_fields_count: int = 0,
         vault_has_credentials_for_domain: bool = False,
+        playbook_path: Path = _DEFAULT_PLAYBOOK_PATH,
     ) -> str:
         controls_json = json.dumps(
             [control.to_prompt_dict() for control in controls],
@@ -172,6 +182,13 @@ class FormPlanner:
                 f"=== CANDIDATE RESUME / CV ===\n{candidate_context.resume_text.strip()}"
             )
 
+        playbook_section = _load_domain_playbook_section(
+            opportunity.apply_url,
+            playbook_path=playbook_path,
+        )
+        if playbook_section:
+            sections.append(playbook_section)
+
         sections.extend(
             [
                 f"=== OPPORTUNITY DETAILS ===\n{opportunity.to_prompt_context()}",
@@ -180,3 +197,36 @@ class FormPlanner:
             ]
         )
         return "\n\n".join(sections) + "\n"
+
+
+def _load_domain_playbook_section(apply_url: str, *, playbook_path: Path) -> str | None:
+    """Read redacted per-domain hints from ``.cache/domain_playbooks.json`` if present."""
+    domain = normalize_domain(apply_url)
+    if not domain or not playbook_path.is_file():
+        return None
+    try:
+        data = json.loads(playbook_path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    entry = data.get(domain)
+    if not isinstance(entry, dict):
+        return None
+
+    requires_login = bool(entry.get("requires_login", False))
+    raw_notes = entry.get("notes", [])
+    clean_notes = [
+        _SECRET_NOTE_RE.sub("[REDACTED]", str(item).strip())
+        for item in (raw_notes if isinstance(raw_notes, list) else [])
+        if str(item).strip()
+    ]
+    lines = [
+        "=== DOMAIN PLAYBOOK ===",
+        f"domain: {domain}",
+        f"requires_login: {str(requires_login).lower()}",
+    ]
+    if clean_notes:
+        lines.append("notes:")
+        lines.extend(f"- {note}" for note in clean_notes[:8])
+    return "\n".join(lines)

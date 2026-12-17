@@ -346,8 +346,10 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.needs_verification, 1)
             self.assertEqual(runner.last_run_stats.qualified, 1)
             self.assertEqual(runner.last_run_stats.evaluated, 2)
-            # Both notified, second opened in new tab, single final input() prompt.
-            self.assertEqual(len(notifications), 2)
+            # Dead 404 tab was auto-closed immediately; live ATS tab remained open until final review.
+            self.assertTrue(shared_ctx.pages[0].closed)
+            self.assertFalse(shared_ctx.pages[1].closed)
+            self.assertEqual(len(notifications), 1)
             self.assertEqual(shared_ctx.new_page_calls, 1)
             self.assertEqual(len(input_prompts), 1)
             self.assertTrue(shared_ctx.closed)
@@ -373,6 +375,10 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
                 self.url = url
                 self._title = title_text
                 self._body = body_text
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
 
             def goto(self, url: str, wait_until: str = "domcontentloaded"):
                 del wait_until
@@ -490,6 +496,7 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
             # Planner ran only once on the landing page, NOT on the expired ATS tab!
             self.assertEqual(planner_steps["count"], 1)
             self.assertEqual(store.get_decision(opp), "needs_verification")
+            self.assertTrue(expired_ats_tab.closed)
 
 
 if __name__ == "__main__":

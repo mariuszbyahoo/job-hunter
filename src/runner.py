@@ -424,10 +424,18 @@ class ApplicationRunner:
         return self._browser_context
 
     def _acquire_session_page(self, context: Any) -> Any:
-        """Reuse the initial tab for the first opportunity; open a new tab for each subsequent one."""
-        if self._open_handoff_tabs == 0 and context.pages:
-            return context.pages[0]
-        return context.new_page()
+        """Reuse an open initial tab when no handoff tabs exist; else open a fresh tab."""
+        open_pages = [p for p in context.pages if not _is_page_closed(p)]
+        if self._open_handoff_tabs == 0 and open_pages:
+            return open_pages[0]
+        try:
+            return context.new_page()
+        except Exception:
+            # Closing the sole tab in Chrome can shut down the context; relaunch cleanly.
+            self._close_shared_browser_context()
+            fresh_context = self._ensure_browser_context()
+            fresh_open = [p for p in fresh_context.pages if not _is_page_closed(p)]
+            return fresh_open[0] if fresh_open else fresh_context.new_page()
 
     def _close_shared_browser_context(self) -> None:
         """Close the shared persistent browser context and tear down Playwright cleanly."""
@@ -477,6 +485,7 @@ class ApplicationRunner:
         context = self._ensure_browser_context()
         try:
             page = self._acquire_session_page(context)
+            session_pages: list[Any] = [page]
             print(f"\nOpening application URL in Chrome: {opportunity.apply_url}")
             nav_response = page.goto(opportunity.apply_url, wait_until="domcontentloaded")
             page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
@@ -571,6 +580,8 @@ class ApplicationRunner:
                 navigated = False
                 if switched_page is not page:
                     page = switched_page
+                    if all(page is not tracked for tracked in session_pages):
+                        session_pages.append(page)
                     last_action_signature = None
                     navigated = True
                     new_url = getattr(page, "url", "new tab")
@@ -596,17 +607,21 @@ class ApplicationRunner:
                     stop_reason = result.reason
                     break
 
-            self._open_handoff_tabs += 1
-            self._handoff_to_user(
-                opportunity=opportunity,
-                evaluation=evaluation,
-                candidate_context=candidate_context,
-                stop_reason=stop_reason,
-                executed_actions=all_executed_actions,
-                is_challenge=is_challenge,
-                is_dead_listing=is_dead_listing,
-                wait_for_user=not keep_browser_open,
-            )
+            if is_dead_listing:
+                for dead_tab in reversed(session_pages):
+                    _safe_close_page(dead_tab)
+                print("[TAB CLOSED] Closed expired/404 listing tab automatically.")
+            else:
+                self._open_handoff_tabs += 1
+                self._handoff_to_user(
+                    opportunity=opportunity,
+                    evaluation=evaluation,
+                    candidate_context=candidate_context,
+                    stop_reason=stop_reason,
+                    executed_actions=all_executed_actions,
+                    is_challenge=is_challenge,
+                    wait_for_user=not keep_browser_open,
+                )
         finally:
             if not keep_browser_open:
                 self._close_shared_browser_context()
@@ -646,16 +661,9 @@ class ApplicationRunner:
         stop_reason: str,
         executed_actions: Sequence[str],
         is_challenge: bool = False,
-        is_dead_listing: bool = False,
         wait_for_user: bool = True,
     ) -> None:
-        if is_dead_listing:
-            notification_title = f"Job Hunter: Needs Verification ({evaluation.fit_score}/100)"
-            notification_body = (
-                f"{opportunity.title} at {opportunity.organization} looks expired or 404. "
-                "Marked needs_verification; tab left open."
-            )
-        elif is_challenge:
+        if is_challenge:
             notification_title = f"Job Hunter: Cloudflare Check ({evaluation.fit_score}/100)"
             notification_body = (
                 f"{opportunity.title} at {opportunity.organization} requires manual verification. "
@@ -674,12 +682,11 @@ class ApplicationRunner:
             if candidate_context.cv_pdf_path is not None
             else "none configured"
         )
-        if is_dead_listing:
-            header = "[NEEDS VERIFICATION — EXPIRED OR 404 LISTING DETECTED]"
-        elif is_challenge:
-            header = "[MANUAL VERIFICATION REQUIRED — CLOUDFLARE / BOT CHALLENGE]"
-        else:
-            header = "[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]"
+        header = (
+            "[MANUAL VERIFICATION REQUIRED — CLOUDFLARE / BOT CHALLENGE]"
+            if is_challenge
+            else "[HUMAN REVIEW REQUIRED — FINAL SUBMISSION IS NEVER AUTOMATED]"
+        )
         print(f"\n{'-' * 72}")
         print(header)
         print(f"Opportunity : {opportunity.title} ({opportunity.organization})")
@@ -768,6 +775,29 @@ def _launch_persistent_browser(
             exc,
         )
         return playwright.chromium.launch_persistent_context(**base_kwargs)
+
+
+def _is_page_closed(page: Any) -> bool:
+    """Return True if a Playwright page (or test fake) is already closed."""
+    is_closed_fn = getattr(page, "is_closed", None)
+    if callable(is_closed_fn):
+        try:
+            return bool(is_closed_fn())
+        except Exception:
+            return True
+    return bool(getattr(page, "closed", False))
+
+
+def _safe_close_page(page: Any) -> None:
+    """Close a browser tab when supported, ignoring non-fatal errors."""
+    if _is_page_closed(page):
+        return
+    close_fn = getattr(page, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception as exc:
+            logger.debug("Ignoring error while closing tab: %s", exc)
 
 
 def _resolve_active_page(

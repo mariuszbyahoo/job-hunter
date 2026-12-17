@@ -1213,6 +1213,215 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
         self.assertEqual(ctx_closed_during_input, [False])
         self.assertTrue(shared_ctx.closed)
 
+    def test_runner_auto_closes_expired_404_410_tabs_while_keeping_cloudflare_and_handoff_open(
+        self,
+    ) -> None:
+        opp_cf = _make_opportunity("opp_cf", "https://cf.example.com/job/1", "Cloudflare Role")
+        opp_404 = _make_opportunity("opp_404", "https://dead.example.com/job/404", "Missing 404 Role")
+        opp_410 = _make_opportunity("opp_410", "https://dead.example.com/job/410", "Gone 410 Role")
+        opp_expired = _make_opportunity(
+            "opp_expired",
+            "https://board.example.com/job/closed",
+            "Closed Role",
+        )
+        opp_live = _make_opportunity("opp_live", "https://ats.example.com/job/ok", "Live ATS Role")
+
+        eval_map = {
+            opp.id: OpportunityEvaluation(
+                fit_score=88,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Good match.",
+            )
+            for opp in (opp_cf, opp_404, opp_410, opp_expired, opp_live)
+        }
+
+        class _TabPage:
+            def __init__(self, idx: int) -> None:
+                self.idx = idx
+                self.url = ""
+                self.closed = False
+
+            def goto(self, url: str, wait_until: str = "domcontentloaded"):
+                del wait_until
+                self.url = url
+                if url.endswith("/404"):
+                    return SimpleNamespace(status=404)
+                if url.endswith("/410"):
+                    return SimpleNamespace(status=410)
+                return SimpleNamespace(status=200)
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                if "cf.example.com" in self.url:
+                    return "Just a moment..."
+                if self.url.endswith("/closed"):
+                    return "Job Closed"
+                return "Application Page"
+
+            def content(self) -> str:
+                if "cf.example.com" in self.url:
+                    return '<div class="cf-turnstile">Verify you are human</div>'
+                if self.url.endswith("/closed"):
+                    return "<html><body>We are no longer accepting applications.</body></html>"
+                return "<form><input name='email' /></form>"
+
+            def locator(self, _selector: str):
+                text = (
+                    "We are no longer accepting applications."
+                    if self.url.endswith("/closed")
+                    else "Apply now"
+                )
+                return SimpleNamespace(inner_text=lambda: text)
+
+            def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                del full_page, type
+                return b"png"
+
+            def is_closed(self) -> bool:
+                return self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _SharedContext:
+            def __init__(self) -> None:
+                self.pages: list[_TabPage] = [_TabPage(0)]
+                self.new_page_calls = 0
+                self.closed = False
+
+            def new_page(self) -> _TabPage:
+                self.new_page_calls += 1
+                page = _TabPage(len(self.pages))
+                self.pages.append(page)
+                return page
+
+            def close(self) -> None:
+                self.closed = True
+
+        shared_ctx = _SharedContext()
+
+        class _PWCM:
+            def __enter__(self):
+                return SimpleNamespace(
+                    chromium=SimpleNamespace(launch_persistent_context=lambda **_kw: shared_ctx)
+                )
+
+            def __exit__(self, *_a):
+                return False
+
+        control = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url="https://ats.example.com/job/ok",
+            tag="input",
+            role="",
+            control_type="text",
+            name="email",
+            element_id="email",
+            label="Email",
+            placeholder="",
+            required=True,
+            current_value="",
+        )
+        input_prompts: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = SeenOpportunityStore(tmp_path / "seen.db")
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=tmp_path / "profile",
+                    evaluate_only=False,
+                    target_matches=10,
+                    max_evaluations=10,
+                ),
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=SimpleNamespace(
+                    plan_step=lambda **_kw: StepPlan(
+                        actions=[FormAction(action="stop_for_user", reasoning="Ready")],
+                        status_message="Ready",
+                    )
+                ),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda p: ([control], {0: p})),  # type: ignore[arg-type]
+                executor=SimpleNamespace(
+                    execute=lambda **_kw: StepExecutionResult(
+                        should_stop=True,
+                        reason="Ready",
+                        executed_actions=("fill(f_0)",),
+                    )
+                ),  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                seen_store=store,
+                input_fn=lambda prompt: (input_prompts.append(prompt) or ""),
+            )
+
+            with mock.patch("src.runner.sync_playwright", return_value=_PWCM()):
+                summaries = runner.run_all(
+                    [opp_cf, opp_404, opp_410, opp_expired, opp_live],
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+            self.assertEqual(len(summaries), 5)
+            # Cloudflare tab (pages[0]) and valid handoff tab (pages[4]) stay open.
+            self.assertFalse(shared_ctx.pages[0].closed)
+            self.assertFalse(shared_ctx.pages[4].closed)
+            # HTTP 404 (pages[1]), HTTP 410 (pages[2]), and expired (pages[3]) tabs are closed immediately.
+            self.assertTrue(shared_ctx.pages[1].closed)
+            self.assertTrue(shared_ctx.pages[2].closed)
+            self.assertTrue(shared_ctx.pages[3].closed)
+            # Dead listings persisted as needs_verification in SQLite.
+            self.assertEqual(store.get_decision(opp_404), "needs_verification")
+            self.assertEqual(store.get_decision(opp_410), "needs_verification")
+            self.assertEqual(store.get_decision(opp_expired), "needs_verification")
+            assert runner.last_run_stats is not None
+            self.assertEqual(runner.last_run_stats.needs_verification, 3)
+            self.assertEqual(runner.last_run_stats.qualified, 2)
+            # Still waits once at the end because Cloudflare + Live tabs remained open.
+            self.assertEqual(len(input_prompts), 1)
+            self.assertTrue(shared_ctx.closed)
+
+        # If ALL opportunities in a batch are 404/expired, no handoff tabs remain open -> no input() prompt!
+        all_dead_ctx = _SharedContext()
+        all_dead_prompts: list[str] = []
+
+        class _PWCMDeadOnly:
+            def __enter__(self):
+                return SimpleNamespace(
+                    chromium=SimpleNamespace(launch_persistent_context=lambda **_kw: all_dead_ctx)
+                )
+
+            def __exit__(self, *_a):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            runner_dead = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=tmp_path / "profile_dead",
+                    evaluate_only=False,
+                ),
+                evaluator=_FakeEvaluator({"opp_404": eval_map["opp_404"]}),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=None,  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                input_fn=lambda prompt: (all_dead_prompts.append(prompt) or ""),
+            )
+            with mock.patch("src.runner.sync_playwright", return_value=_PWCMDeadOnly()):
+                runner_dead.run_all(
+                    [opp_404],
+                    candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                )
+
+        self.assertTrue(all_dead_ctx.pages[0].closed)
+        self.assertEqual(all_dead_prompts, [])
+        self.assertTrue(all_dead_ctx.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

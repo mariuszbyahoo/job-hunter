@@ -378,6 +378,7 @@ class ApplicationRunner:
         self._config.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
         all_executed_actions: list[str] = []
         step_history: list[str] = []
+        filled_fields_count = 0
         last_action_signature: tuple[tuple[str | None, str, str | None], ...] | None = None
         stop_reason = f"Reached max_steps ({self._config.max_steps}); ready for manual review."
 
@@ -410,6 +411,7 @@ class ApplicationRunner:
                         opportunity=opportunity,
                         evaluation=evaluation,
                         previous_steps=step_history,
+                        filled_fields_count=filled_fields_count,
                     )
                     print(f"\n--- Step {step_num}/{self._config.max_steps}: {plan.status_message} ---")
                     for action in plan.actions:
@@ -435,7 +437,9 @@ class ApplicationRunner:
                         actions=plan.actions,
                         cv_pdf_path=candidate_context.cv_pdf_path,
                         status_message=plan.status_message,
+                        filled_fields_count=filled_fields_count,
                     )
+                    filled_fields_count += result.filled_fields_delta
                     all_executed_actions.extend(result.executed_actions)
                     if result.executed_actions:
                         step_history.append(

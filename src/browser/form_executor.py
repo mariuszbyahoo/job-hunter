@@ -46,8 +46,9 @@ class FormExecutor:
         actions: Sequence[FormAction],
         cv_pdf_path: Path | None,
         status_message: str = "",
+        filled_fields_count: int = 0,
     ) -> StepExecutionResult:
-        """Execute a step's actions and indicate whether control should return to the user."""
+        """Execute a step's actions and track newly filled fields for context-aware guardrails."""
         if not actions:
             return StepExecutionResult(
                 should_stop=True,
@@ -61,14 +62,18 @@ class FormExecutor:
             else None
         )
         executed: list[str] = []
+        filled_delta = 0
         last_frame_idx = 0
 
         for action in actions:
+            current_filled = filled_fields_count + filled_delta
+
             if action.action == "stop_for_user":
                 return StepExecutionResult(
                     should_stop=True,
                     reason=action.reasoning or status_message or "Paused for human review.",
                     executed_actions=tuple(executed),
+                    filled_fields_delta=filled_delta,
                 )
 
             if action.action == "click_next":
@@ -77,6 +82,8 @@ class FormExecutor:
                     frame_map=frame_map,
                     preferred_frame_idx=last_frame_idx,
                     executed=executed,
+                    filled_fields_count=current_filled,
+                    filled_delta=filled_delta,
                 )
                 return next_result
 
@@ -95,6 +102,7 @@ class FormExecutor:
                 )
                 if picked:
                     executed.append(f"pick_option({action.value!r})")
+                    filled_delta += 1
                 else:
                     logger.warning(
                         "Could not find visible custom option %r in frame %s or main page.",
@@ -124,12 +132,16 @@ class FormExecutor:
                 )
                 continue
 
-            if action.action == "click" and is_forbidden_submit_control(meta):
+            if action.action == "click" and is_forbidden_submit_control(
+                meta,
+                filled_fields_count=current_filled,
+            ):
                 logger.warning(
-                    "Submission guardrail blocked click on %s (label=%r, value=%r).",
+                    "Submission guardrail blocked click on %s (label=%r, value=%r, filled=%d).",
                     meta.field_id,
                     meta.label,
                     meta.current_value,
+                    current_filled,
                 )
                 return StepExecutionResult(
                     should_stop=True,
@@ -139,6 +151,7 @@ class FormExecutor:
                     ),
                     executed_actions=tuple(executed),
                     guardrail_triggered=True,
+                    filled_fields_delta=filled_delta,
                 )
 
             if action.action == "upload_cv" and resolved_cv_path is None:
@@ -153,8 +166,10 @@ class FormExecutor:
                         "Attach your resume manually or pass --cv-pdf."
                     ),
                     executed_actions=tuple(executed),
+                    filled_fields_delta=filled_delta,
                 )
 
+            before_count = len(executed)
             self._execute_control_action(
                 page=page,
                 locator=locator,
@@ -163,11 +178,14 @@ class FormExecutor:
                 resolved_cv_path=resolved_cv_path,
                 executed=executed,
             )
+            if len(executed) > before_count and action.action in {"fill", "select", "upload_cv"}:
+                filled_delta += 1
 
         if not executed:
             return StepExecutionResult(
                 should_stop=True,
                 reason="No executable actions succeeded in this step; handing off to user.",
+                filled_fields_delta=filled_delta,
             )
 
         # Continue loop so the next step captures a fresh screenshot and verifies
@@ -176,6 +194,7 @@ class FormExecutor:
             should_stop=False,
             reason=status_message or "Step actions completed; inspecting updated page state.",
             executed_actions=tuple(executed),
+            filled_fields_delta=filled_delta,
         )
 
     def _execute_control_action(
@@ -222,6 +241,8 @@ class FormExecutor:
         frame_map: Mapping[int, Frame],
         preferred_frame_idx: int,
         executed: list[str],
+        filled_fields_count: int = 0,
+        filled_delta: int = 0,
     ) -> StepExecutionResult:
         contexts: list[Page | Frame] = []
         if preferred_frame_idx in frame_map:
@@ -230,11 +251,11 @@ class FormExecutor:
             contexts.append(page)
 
         for ctx in contexts:
-            button = self._find_safe_next_button(ctx)
+            button = self._find_safe_next_button(ctx, filled_fields_count=filled_fields_count)
             if button is None:
                 continue
             label = self._read_button_label(button)
-            if not is_safe_next_button_text(label):
+            if not is_safe_next_button_text(label, filled_fields_count=filled_fields_count):
                 logger.warning(
                     "Submission guardrail blocked click_next on button labeled %r.",
                     label,
@@ -247,6 +268,7 @@ class FormExecutor:
                     ),
                     executed_actions=tuple(executed),
                     guardrail_triggered=True,
+                    filled_fields_delta=filled_delta,
                 )
             button.click()
             page.wait_for_timeout(self._navigation_wait_ms)
@@ -255,15 +277,22 @@ class FormExecutor:
                 should_stop=False,
                 reason=f"Advanced multi-step form via '{label}'.",
                 executed_actions=tuple(executed),
+                filled_fields_delta=filled_delta,
             )
 
         return StepExecutionResult(
             should_stop=True,
             reason="Could not find a safe Next/Continue step button; handing off to user.",
             executed_actions=tuple(executed),
+            filled_fields_delta=filled_delta,
         )
 
-    def _find_safe_next_button(self, ctx: Page | Frame) -> Locator | None:
+    def _find_safe_next_button(
+        self,
+        ctx: Page | Frame,
+        *,
+        filled_fields_count: int = 0,
+    ) -> Locator | None:
         for text in _NEXT_STEP_CANDIDATE_TEXTS:
             candidates = ctx.get_by_role("button", name=text)
             count = candidates.count()
@@ -273,7 +302,7 @@ class FormExecutor:
                     if not candidate.is_visible():
                         continue
                     label = self._read_button_label(candidate)
-                    if is_safe_next_button_text(label):
+                    if is_safe_next_button_text(label, filled_fields_count=filled_fields_count):
                         return candidate
                 except Exception:
                     continue

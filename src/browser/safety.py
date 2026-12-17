@@ -7,19 +7,26 @@ import unicodedata
 
 from src.models import ControlMetadata
 
-# Forbidden keywords (normalized without diacritics) indicating final application submission.
-_FORBIDDEN_SUBMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
+APPLY_GUARDRAIL_MIN_FILLED_FIELDS = 2
+
+# Unambiguously final submission keywords (normalized ASCII) — ALWAYS blocked regardless of step.
+_ALWAYS_FORBIDDEN_SUBMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsubmit\b"),
-    re.compile(r"\bapply\b"),
     re.compile(r"\bsend\b"),
     re.compile(r"\bwyslij\b"),
     re.compile(r"\bzglos\b"),
-    re.compile(r"\baplikuj\b"),
     re.compile(r"\bprzeslij\b"),
     re.compile(r"\bzloz\b"),
     re.compile(r"\bconfirm\s+application\b"),
     re.compile(r"\bcomplete\s+application\b"),
     re.compile(r"\bfinish\s+application\b"),
+)
+
+# Navigation-style Apply CTAs allowed ONLY before 2 form fields have been filled
+# (e.g., clicking 'Apply now' on a job description landing page to open the form).
+_APPLY_CTA_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bapply\b"),
+    re.compile(r"\baplikuj\b"),
 )
 
 _NON_SUBMIT_CONTROL_TYPES: frozenset[str] = frozenset(
@@ -37,19 +44,40 @@ def normalize_for_guardrail(text: str) -> str:
     return " ".join(ascii_only.lower().split())
 
 
-def contains_forbidden_submit_text(text: str) -> bool:
-    """Return True if a button/control label looks like a final Submit/Apply/Send action."""
+def contains_forbidden_submit_text(
+    text: str,
+    *,
+    allow_initial_apply: bool = False,
+) -> bool:
+    """Return True if a button/control label looks like a forbidden submission action.
+
+    When ``allow_initial_apply`` is True (fewer than 2 form fields filled), navigation-style
+    ``Apply`` / ``Aplikuj`` labels are permitted while ``Submit`` / ``Send`` / ``Wyślij`` /
+    ``Zgłoś`` / ``Prześlij`` / ``Złóż`` / ``Confirm|Complete|Finish application`` remain blocked.
+    """
     if not text or not text.strip():
         return False
     normalized = normalize_for_guardrail(text)
-    return any(pattern.search(normalized) for pattern in _FORBIDDEN_SUBMIT_PATTERNS)
+    if any(pattern.search(normalized) for pattern in _ALWAYS_FORBIDDEN_SUBMIT_PATTERNS):
+        return True
+    if not allow_initial_apply and any(
+        pattern.search(normalized) for pattern in _APPLY_CTA_PATTERNS
+    ):
+        return True
+    return False
 
 
-def is_forbidden_submit_control(control: ControlMetadata) -> bool:
+def is_forbidden_submit_control(
+    control: ControlMetadata,
+    *,
+    filled_fields_count: int = APPLY_GUARDRAIL_MIN_FILLED_FIELDS,
+) -> bool:
     """Check whether clicking ``control`` could trigger final form submission.
 
-    Checkboxes, radios, inputs, selects, and custom dropdown triggers are exempt
-    because their labels may legitimately mention words like 'application' or 'submit'.
+    Defaults to ``filled_fields_count=2`` (fail-closed) so callers must explicitly pass
+    a lower count when on an unfilled landing page. ``input[type="submit"]`` is ALWAYS
+    blocked regardless of ``filled_fields_count``. Checkboxes, radios, inputs, selects,
+    and custom dropdown triggers are exempt.
     """
     if control.control_type == "submit":
         return True
@@ -58,10 +86,16 @@ def is_forbidden_submit_control(control: ControlMetadata) -> bool:
         return False
     if control.role in _NON_SUBMIT_ROLES:
         return False
+
+    allow_initial_apply = filled_fields_count < APPLY_GUARDRAIL_MIN_FILLED_FIELDS
+
     if control.aria_haspopup == "listbox" or control.aria_expanded in {"true", "false"}:
         # Custom dropdown toggle buttons open a menu rather than submitting the form,
         # unless their own visible label explicitly says Submit/Apply/Send.
-        return contains_forbidden_submit_text(control.current_value)
+        return contains_forbidden_submit_text(
+            control.current_value,
+            allow_initial_apply=allow_initial_apply,
+        )
 
     if control.tag in {"input", "textarea", "select"} and control.control_type not in {
         "submit",
@@ -71,11 +105,22 @@ def is_forbidden_submit_control(control: ControlMetadata) -> bool:
         return False
 
     candidate_texts = (control.label, control.current_value, control.name, control.element_id)
-    return any(contains_forbidden_submit_text(text) for text in candidate_texts)
+    return any(
+        contains_forbidden_submit_text(text, allow_initial_apply=allow_initial_apply)
+        for text in candidate_texts
+    )
 
 
-def is_safe_next_button_text(text: str) -> bool:
-    """Verify a multi-step navigation button is safe to click (never a submit action)."""
+def is_safe_next_button_text(
+    text: str,
+    *,
+    filled_fields_count: int = APPLY_GUARDRAIL_MIN_FILLED_FIELDS,
+) -> bool:
+    """Verify a navigation button is safe to click (never a final submission action)."""
     if not text or not text.strip():
         return False
-    return not contains_forbidden_submit_text(text)
+    allow_initial_apply = filled_fields_count < APPLY_GUARDRAIL_MIN_FILLED_FIELDS
+    return not contains_forbidden_submit_text(
+        text,
+        allow_initial_apply=allow_initial_apply,
+    )

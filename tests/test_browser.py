@@ -334,6 +334,8 @@ class TestFormExecutor(unittest.TestCase):
             self.assertEqual(option_loc.calls, [("click", None)])
             self.assertEqual(file_loc.calls, [("set_input_files", str(cv_pdf.resolve()))])
             self.assertEqual(len(result.executed_actions), 5)
+            # fill + select + pick_option + upload_cv = 4 filled fields (click does not count).
+            self.assertEqual(result.filled_fields_delta, 4)
 
     def test_guardrail_blocks_submit_click_and_unsafe_next_button(self) -> None:
         submit_loc = _FakeLocator()
@@ -441,6 +443,107 @@ class TestFormExecutor(unittest.TestCase):
         )
         self.assertTrue(res.should_stop)
         self.assertEqual(res.executed_actions, ())
+
+    def test_executor_allows_initial_apply_click_below_two_fields_and_blocks_at_two_or_more(
+        self,
+    ) -> None:
+        apply_loc = _FakeLocator()
+        fill_loc_0 = _FakeLocator()
+        fill_loc_1 = _FakeLocator()
+        submit_loc = _FakeLocator()
+
+        page = _FakeFrameOrPage(
+            locators={
+                '[data-ai-field-id="f_apply"]': apply_loc,
+                '[data-ai-field-id="f_0"]': fill_loc_0,
+                '[data-ai-field-id="f_1"]': fill_loc_1,
+                '[data-ai-field-id="f_submit"]': submit_loc,
+            }
+        )
+        apply_ctrl = _make_control(
+            "f_apply", tag="button", control_type="button", label="Apply now", current_value="Apply now"
+        )
+        submit_ctrl = _make_control(
+            "f_submit", tag="input", control_type="submit", label="Apply now", current_value="Apply now"
+        )
+        fill_ctrl_0 = _make_control("f_0", label="Name")
+        fill_ctrl_1 = _make_control("f_1", label="Email")
+
+        executor = FormExecutor(action_wait_ms=0, navigation_wait_ms=0)
+
+        # 1. With filled_fields_count=0, clicking button 'Apply now' to open form is allowed.
+        res_open = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[apply_ctrl],
+            actions=[FormAction(field_id="f_apply", action="click", reasoning="Open application form")],
+            cv_pdf_path=None,
+            filled_fields_count=0,
+        )
+        self.assertFalse(res_open.should_stop)
+        self.assertFalse(res_open.guardrail_triggered)
+        self.assertEqual(apply_loc.calls, [("click", None)])
+        self.assertEqual(res_open.filled_fields_delta, 0)
+
+        # 2. Even with filled_fields_count=0, input[type="submit"] is ALWAYS blocked.
+        res_native_submit = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[submit_ctrl],
+            actions=[FormAction(field_id="f_submit", action="click", reasoning="Click")],
+            cv_pdf_path=None,
+            filled_fields_count=0,
+        )
+        self.assertTrue(res_native_submit.should_stop)
+        self.assertTrue(res_native_submit.guardrail_triggered)
+        self.assertEqual(submit_loc.calls, [])
+
+        # 3. After filling 2 fields in the same step, clicking 'Apply now' is blocked immediately.
+        apply_loc.calls.clear()
+        res_after_fills = executor.execute(
+            page=page,  # type: ignore[arg-type]
+            frame_map={0: page},  # type: ignore[dict-item]
+            controls=[fill_ctrl_0, fill_ctrl_1, apply_ctrl],
+            actions=[
+                FormAction(field_id="f_0", action="fill", value="Alex", reasoning="Name"),
+                FormAction(field_id="f_1", action="fill", value="alex@example.com", reasoning="Email"),
+                FormAction(field_id="f_apply", action="click", reasoning="Submit"),
+            ],
+            cv_pdf_path=None,
+            filled_fields_count=0,
+        )
+        self.assertTrue(res_after_fills.should_stop)
+        self.assertTrue(res_after_fills.guardrail_triggered)
+        self.assertEqual(res_after_fills.filled_fields_delta, 2)
+        self.assertEqual(apply_loc.calls, [])
+
+    def test_form_planner_prompt_includes_filled_fields_count_guidance(self) -> None:
+        ctx = CandidateContext(
+            profile=CandidateProfile(full_name="Alex Rivera", email="alex@example.com"),
+            resume_text="Senior .NET engineer.",
+        )
+        opp = Opportunity(
+            id="opp_1",
+            title="Senior Engineer",
+            organization="Acme",
+            apply_url="https://example.com/job/1",
+            opportunity_description="Build backend APIs.",
+        )
+        evaluation = OpportunityEvaluation(
+            fit_score=85,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Great fit.",
+        )
+        prompt = FormPlanner._build_prompt(
+            controls=[_make_control("f_0", tag="button", control_type="button", label="Apply now")],
+            candidate_context=ctx,
+            opportunity=opp,
+            evaluation=evaluation,
+            previous_steps=(),
+            filled_fields_count=0,
+        )
+        self.assertIn("filled_fields_count: 0", prompt)
 
 
 if __name__ == "__main__":

@@ -24,10 +24,15 @@ _INSPECT_FRAME_JS = """
         '[role="listbox"]',
         '[role="checkbox"]',
         '[aria-haspopup="listbox"]',
-        'button[aria-expanded]'
+        'button[aria-expanded]',
+        'button',
+        'a[href]',
+        '[role="button"]'
     ].join(',');
 
     const elements = Array.from(document.querySelectorAll(selector));
+    const applyCtaRe = /\b(apply|aplikuj)\b/i;
+    const hardSubmitRe = /\b(submit|send|wyślij|wyslij|zgłoś|zglos|prześlij|przeslij|złóż|zloz)\b/i;
 
     const getLabel = (el) => {
         if (el.id) {
@@ -70,6 +75,7 @@ _INSPECT_FRAME_JS = """
     const isEligibleControl = (el) => {
         if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
         const tag = el.tagName.toLowerCase();
+        const role = (el.getAttribute('role') || '').toLowerCase();
         const inputType = (el.getAttribute('type') || '').toLowerCase();
 
         // Never expose hidden fields or native submit inputs as fillable controls.
@@ -81,7 +87,24 @@ _INSPECT_FRAME_JS = """
         if (tag === 'input' && inputType === 'file') {
             return true;
         }
-        return isVisuallyVisible(el);
+        if (!isVisuallyVisible(el)) {
+            return false;
+        }
+        // For generic buttons/links without dropdown attributes, only include navigation-style
+        // Apply / Aplikuj CTAs (never Submit/Send/Wyślij or arbitrary page links).
+        const isGenericButtonOrLink = (
+            (tag === 'button' && !el.hasAttribute('aria-expanded') && el.getAttribute('aria-haspopup') !== 'listbox')
+            || tag === 'a'
+            || (role === 'button' && !el.hasAttribute('aria-expanded') && el.getAttribute('aria-haspopup') !== 'listbox')
+        );
+        if (isGenericButtonOrLink) {
+            if (tag === 'button' && inputType === 'submit') return false;
+            const text = `${el.innerText || ''} ${el.getAttribute('aria-label') || ''}`.trim();
+            if (!text || text.length > 60) return false;
+            if (hardSubmitRe.test(text)) return false;
+            return applyCtaRe.test(text);
+        }
+        return true;
     };
 
     const eligible = elements.filter(isEligibleControl);

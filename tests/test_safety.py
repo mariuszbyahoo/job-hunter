@@ -104,6 +104,61 @@ class TestSubmissionGuardrail(unittest.TestCase):
             current_value="Next",
         )
         self.assertTrue(is_forbidden_submit_control(native_submit))
+        self.assertTrue(is_forbidden_submit_control(native_submit, filled_fields_count=0))
+        self.assertTrue(is_forbidden_submit_control(native_submit, filled_fields_count=1))
+
+    def test_allows_initial_apply_cta_when_fewer_than_two_fields_filled(self) -> None:
+        for tag, ctrl_type, label in (
+            ("button", "button", "Apply"),
+            ("button", "button", "Apply now"),
+            ("a", "a", "Apply for this job"),
+            ("button", "button", "Aplikuj"),
+            ("a", "a", "Aplikuj teraz"),
+        ):
+            ctrl = _make_control(tag=tag, control_type=ctrl_type, label=label, current_value=label)
+            for count in (0, 1):
+                with self.subTest(label=label, filled_fields_count=count):
+                    self.assertFalse(
+                        is_forbidden_submit_control(ctrl, filled_fields_count=count)
+                    )
+                    self.assertTrue(
+                        is_safe_next_button_text(label, filled_fields_count=count)
+                    )
+
+    def test_blocks_apply_and_aplikuj_when_two_or_more_fields_filled(self) -> None:
+        for label in ("Apply", "Apply now", "Aplikuj", "Aplikuj teraz"):
+            ctrl = _make_control(tag="button", control_type="button", label=label, current_value=label)
+            for count in (2, 5):
+                with self.subTest(label=label, filled_fields_count=count):
+                    self.assertTrue(
+                        is_forbidden_submit_control(ctrl, filled_fields_count=count)
+                    )
+                    self.assertFalse(
+                        is_safe_next_button_text(label, filled_fields_count=count)
+                    )
+
+    def test_always_blocks_final_submission_wording_even_when_zero_fields_filled(self) -> None:
+        always_blocked = (
+            "Submit",
+            "Submit Application",
+            "Apply & Submit",
+            "Send",
+            "Send Proposal",
+            "Wyślij",
+            "Wyślij aplikację",
+            "Zgłoś się",
+            "Prześlij aplikację",
+            "Złóż aplikację",
+            "Confirm Application",
+            "Complete Application",
+            "Finish Application",
+        )
+        for label in always_blocked:
+            ctrl = _make_control(tag="button", control_type="button", label=label, current_value=label)
+            with self.subTest(label=label):
+                self.assertTrue(is_forbidden_submit_control(ctrl, filled_fields_count=0))
+                self.assertTrue(is_forbidden_submit_control(ctrl, filled_fields_count=1))
+                self.assertFalse(is_safe_next_button_text(label, filled_fields_count=0))
 
 
 if __name__ == "__main__":

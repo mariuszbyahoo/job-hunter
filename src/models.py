@@ -371,3 +371,4 @@ class StepExecutionResult:
     reason: str
     executed_actions: tuple[str, ...] = ()
     guardrail_triggered: bool = False
+    filled_fields_delta: int = 0

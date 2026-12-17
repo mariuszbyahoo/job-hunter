@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -101,6 +102,10 @@ class _FakeLocator:
     def select_option(self, *, label: str | None = None, value: str | None = None) -> None:
         if label is not None and self._fail_select_label:
             raise RuntimeError("Label not found")
+        if value is not None and self._attrs.get("fail_select_value") == "1":
+            valid_values = {v for v in (self._attrs.get("valid_values") or "").split("|") if v}
+            if value not in valid_values:
+                raise RuntimeError("Value not found")
         self.calls.append(("select_option", label if label is not None else value))
 
     def click(self) -> None:
@@ -136,8 +141,13 @@ class _FakeFrameOrPage:
     def locator(self, selector: str) -> _FakeLocator:
         return self._locators.get(selector, _FakeLocator(count_value=0, visible=False))
 
-    def get_by_role(self, role: str, *, name: str, exact: bool = False) -> _FakeLocator:
+    def get_by_role(self, role: str, *, name: str | re.Pattern[str], exact: bool = False) -> _FakeLocator:
         del exact
+        if isinstance(name, re.Pattern):
+            for (stored_role, stored_name), loc in self._role_locators.items():
+                if stored_role == role and name.search(stored_name):
+                    return loc
+            return _FakeLocator(count_value=0, visible=False)
         return self._role_locators.get(
             (role, name),
             _FakeLocator(count_value=0, visible=False),
@@ -369,6 +379,25 @@ class TestFormPlanner(unittest.TestCase):
                     opportunity=opp,
                     evaluation=evaluation,
                 )
+
+    def test_prompt_includes_split_phone_country_code_and_local_number_rules(self) -> None:
+        ctx, opp, evaluation, controls = self._sample_inputs()
+        prompt = FormPlanner._build_prompt(
+            controls=controls,
+            candidate_context=ctx,
+            opportunity=opp,
+            evaluation=evaluation,
+            previous_steps=(),
+        )
+        expected_fragments = [
+            ("split_phone", "splits phone"),
+            ("dial_code", "+48"),
+            ("no_duplicate_prefix", "WITHOUT duplicating the country code prefix"),
+            ("single_phone_format", "+<country_code> <number>"),
+        ]
+        for label, fragment in expected_fragments:
+            with self.subTest(rule=label):
+                self.assertIn(fragment, prompt)
 
 
 class TestFormExecutor(unittest.TestCase):
@@ -852,6 +881,136 @@ class TestFormExecutor(unittest.TestCase):
                 ],
             )
             self.assertEqual(summary.stop_reason, "ATS form loaded")
+
+    def test_select_and_pick_option_fuzzy_dial_code_matching_contract(self) -> None:
+        cases = [
+            (
+                "select_dial_code_matches_poland_label",
+                "select",
+                "+48",
+                (ControlOption(value="US", label="United States (+1)"), ControlOption(value="PL", label="Poland (+48)")),
+                "PL",
+            ),
+            (
+                "select_label_with_dial_code_matches_plus48_poland",
+                "select",
+                "Poland (+48)",
+                (ControlOption(value="+1", label="+1 US"), ControlOption(value="+48", label="+48 Poland")),
+                "+48",
+            ),
+            (
+                "select_partial_dial_code_plus4_does_not_match_plus48",
+                "select",
+                "+4",
+                (ControlOption(value="PL", label="Poland (+48)"),),
+                None,
+            ),
+            (
+                "select_empty_value_does_not_match",
+                "select",
+                "",
+                (ControlOption(value="PL", label="Poland (+48)"),),
+                None,
+            ),
+            (
+                "pick_option_dial_code_matches_custom_option",
+                "pick_option",
+                "+48",
+                (),
+                "clicked",
+            ),
+            (
+                "pick_option_partial_dial_code_plus4_does_not_match",
+                "pick_option",
+                "+4",
+                (),
+                None,
+            ),
+            (
+                "pick_option_empty_value_skips",
+                "pick_option",
+                "",
+                (),
+                None,
+            ),
+        ]
+        for label, action_kind, action_value, options, expected in cases:
+            with self.subTest(case=label):
+                executor = FormExecutor(action_wait_ms=0)
+                if action_kind == "select":
+                    select_loc = _FakeLocator(
+                        fail_select_label=True,
+                        attrs={
+                            "fail_select_value": "1",
+                            "valid_values": "|".join(opt.value for opt in options),
+                        },
+                    )
+                    ctrl = ControlMetadata(
+                        field_id="f_cc",
+                        frame_idx=0,
+                        frame_url="https://example.com/form",
+                        tag="select",
+                        role="",
+                        control_type="select-one",
+                        name="country_code",
+                        element_id="country_code",
+                        label="Country Code",
+                        placeholder="",
+                        required=True,
+                        current_value="+1",
+                        options=options,
+                    )
+                    page = _FakeFrameOrPage(locators={'[data-ai-field-id="f_cc"]': select_loc})
+                    result = executor.execute(
+                        page=page,  # type: ignore[arg-type]
+                        frame_map={0: page},  # type: ignore[dict-item]
+                        controls=[ctrl],
+                        cv_pdf_path=None,
+                        actions=[
+                            FormAction(
+                                field_id="f_cc",
+                                action="select",
+                                value=action_value,
+                                reasoning="Select country code",
+                            )
+                        ],
+                    )
+                    if expected is None:
+                        self.assertEqual(result.executed_actions, ())
+                        self.assertEqual(select_loc.calls, [])
+                    else:
+                        self.assertIn(("select_option", expected), select_loc.calls)
+                else:
+                    option_loc = _FakeLocator()
+                    ctrl = _make_control(
+                        "f_cc",
+                        tag="button",
+                        control_type="custom_dropdown",
+                        role="combobox",
+                        label="Country Code",
+                    )
+                    page = _FakeFrameOrPage(
+                        role_locators={("option", "Poland (+48)"): option_loc}
+                    )
+                    result = executor.execute(
+                        page=page,  # type: ignore[arg-type]
+                        frame_map={0: page},  # type: ignore[dict-item]
+                        controls=[ctrl],
+                        cv_pdf_path=None,
+                        actions=[
+                            FormAction(
+                                field_id="f_cc",
+                                action="pick_option",
+                                value=action_value,
+                                reasoning="Pick country code option",
+                            )
+                        ],
+                    )
+                    if expected is None:
+                        self.assertEqual(result.executed_actions, ())
+                        self.assertEqual(option_loc.calls, [])
+                    else:
+                        self.assertIn(("click", None), option_loc.calls)
 
 
 if __name__ == "__main__":

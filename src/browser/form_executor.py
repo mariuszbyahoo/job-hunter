@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -247,10 +248,11 @@ class FormExecutor:
                 locator.fill(action.value)
                 executed.append(f"fill({meta.field_id})")
             elif action.action == "select" and action.value is not None:
-                try:
-                    locator.select_option(label=action.value)
-                except Exception:
-                    locator.select_option(value=action.value)
+                self._select_native_option(
+                    locator=locator,
+                    meta=meta,
+                    option_text=action.value,
+                )
                 executed.append(f"select({meta.field_id}, {action.value!r})")
             elif action.action == "click":
                 locator.click()
@@ -381,6 +383,42 @@ class FormExecutor:
                 continue
         return " ".join(parts)
 
+    def _select_native_option(
+        self,
+        *,
+        locator: Locator,
+        meta: ControlMetadata,
+        option_text: str,
+    ) -> None:
+        """Select a native ``<select>`` option by label, value, or fuzzy dial-code match."""
+        try:
+            locator.select_option(label=option_text)
+            return
+        except Exception:
+            pass
+        try:
+            locator.select_option(value=option_text)
+            return
+        except Exception as exc:
+            dial_code = _extract_dial_code(option_text)
+            if dial_code is not None:
+                dial_re = _dial_code_pattern(dial_code)
+                for opt in meta.options:
+                    if dial_re.search(opt.label) or dial_re.search(opt.value):
+                        if opt.value:
+                            try:
+                                locator.select_option(value=opt.value)
+                                return
+                            except Exception:
+                                pass
+                        if opt.label:
+                            try:
+                                locator.select_option(label=opt.label)
+                                return
+                            except Exception:
+                                pass
+            raise exc
+
     def _pick_custom_option(
         self,
         *,
@@ -389,22 +427,34 @@ class FormExecutor:
         target_frame_idx: int,
         option_text: str,
     ) -> bool:
-        """Select a visible option by text from an open custom dropdown or listbox."""
+        """Select a visible option by text or dial-code from an open custom dropdown or listbox."""
         contexts: list[Page | Frame] = []
         if target_frame_idx in frame_map:
             contexts.append(frame_map[target_frame_idx])
         if page not in contexts:
             contexts.append(page)
 
+        dial_code = _extract_dial_code(option_text)
+        dial_re = _dial_code_pattern(dial_code) if dial_code is not None else None
+
         for ctx in contexts:
             # Prefer exact ARIA option/menuitem matches first, then broader list/option elements.
-            locator_candidates = (
+            locator_candidates: list[Locator] = [
                 ctx.get_by_role("option", name=option_text, exact=True),
                 ctx.get_by_role("option", name=option_text),
                 ctx.get_by_role("menuitem", name=option_text),
                 ctx.locator("li").filter(has_text=option_text),
                 ctx.locator('div[class*="option"]').filter(has_text=option_text),
-            )
+            ]
+            if dial_re is not None:
+                locator_candidates.extend(
+                    [
+                        ctx.get_by_role("option", name=dial_re),
+                        ctx.get_by_role("menuitem", name=dial_re),
+                        ctx.locator("li").filter(has_text=dial_re),
+                        ctx.locator('div[class*="option"]').filter(has_text=dial_re),
+                    ]
+                )
             for candidate_group in locator_candidates:
                 if candidate_group.count() == 0:
                     continue
@@ -417,6 +467,20 @@ class FormExecutor:
                 except Exception:
                     continue
         return False
+
+
+_DIAL_CODE_RE = re.compile(r"(?<!\d)\+\d{1,4}(?!\d)")
+
+
+def _extract_dial_code(text: str) -> str | None:
+    """Extract an international dial code (e.g. ``+48``) from ``text``, if present."""
+    match = _DIAL_CODE_RE.search(text.strip())
+    return match.group(0) if match is not None else None
+
+
+def _dial_code_pattern(dial_code: str) -> re.Pattern[str]:
+    """Build a boundary-aware regex matching ``dial_code`` without partial-digit collisions."""
+    return re.compile(rf"(?:^|\D){re.escape(dial_code)}(?:\D|$)")
 
 
 def _is_navigation_control(meta: ControlMetadata) -> bool:

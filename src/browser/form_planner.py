@@ -140,6 +140,17 @@ class FormPlanner:
             ),
             f"=== PREVIOUS ACTIONS TAKEN ON THIS FORM ===\n{history_block}",
             f"=== AVAILABLE PDF FOR upload_cv ===\n{pdf_status}",
+            (
+                "=== PHONE NUMBER FIELD RULES ===\n"
+                "- When a form splits phone input into two fields (a country-code <select>, "
+                "custom combobox/listbox, or text field paired with a local phone field):\n"
+                "  1. Always extract the exact country dial code from candidate.json or the resume PDF "
+                "(e.g., `+48` / `Poland`) and select/fill it instead of leaving the form default (such as `+1`).\n"
+                "  2. In the paired local phone number field, enter the remaining digits WITHOUT duplicating "
+                "the country code prefix.\n"
+                "- For a single phone input field, keep entering the full international format "
+                "(`+<country_code> <number>`)."
+            ),
         ]
 
         profile_dict = candidate_context.to_profile_dict()

@@ -32,3 +32,7 @@
   3. **Preview / AutoFix:** For log-driven bugs, run `run_autofix_cycle(project, dry_run=True)` first to propose a minimal exact-match diff and 4-case `subTest` contract test. Run `dry_run=False` on an isolated `autofix/*` branch only after user confirmation (or explicit instruction).
   4. **Verify:** Run the offline test suite (`python -m unittest discover -s tests -v` or PS tests).
   5. **Close the Loop:** After a green fix, call `record_resolution(...)` to store the root cause in `.cache/runbook.db`, sync `docs/SYSTEM_REFERENCE.md` + export to `~/dev/AI-dev/RootFolderDocs/`, and call `reindex_project(project)` so ChromaDB stays current.
+
+## Browser Session Guardrail (Detached CDP Chrome)
+- `job-hunter` attaches to a detached Chrome instance over CDP (`http://127.0.0.1:9222`) so qualified handoff tabs remain open for the user after a run finishes.
+- Agents must NEVER close the user's Chrome window or send Enter to terminate interactive handoff sessions.

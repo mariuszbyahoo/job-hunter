@@ -1422,6 +1422,198 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
         self.assertEqual(all_dead_prompts, [])
         self.assertTrue(all_dead_ctx.closed)
 
+    def test_cdp_detached_chrome_persistence_launch_and_fallback_contract(self) -> None:
+        opp = Opportunity(
+            id="opp_cdp",
+            title="Senior Python Engineer",
+            organization="Acme",
+            apply_url="https://example.com/jobs/cdp",
+            opportunity_description="Build Python APIs.",
+            source_name="arbeitnow",
+        )
+        passing_eval = OpportunityEvaluation(
+            fit_score=90,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Great fit.",
+        )
+
+        class _FakePage:
+            def __init__(self, url: str = "about:blank") -> None:
+                self.url = url
+                self.closed = False
+
+            def goto(self, u: str, **_kw):
+                self.url = u
+                return SimpleNamespace(status=200)
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                return "Senior Python Engineer"
+
+            def content(self) -> str:
+                return "<html><body>Apply here</body></html>"
+
+            def locator(self, _s: str):
+                return SimpleNamespace(inner_text=lambda: "Apply here")
+
+            def screenshot(self, **_kw) -> bytes:
+                return b"png"
+
+            def is_closed(self) -> bool:
+                return self.closed
+
+            def close(self) -> None:
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+
+            with self.subTest(case="happy_path_cdp_reachable_leaves_tabs_and_chrome_open"):
+                handoff_page = _FakePage()
+                cdp_ctx = SimpleNamespace(
+                    pages=[handoff_page],
+                    closed=False,
+                    new_page=lambda: _FakePage(),
+                    close=lambda: setattr(cdp_ctx, "closed", True),
+                )
+                cdp_browser = SimpleNamespace(
+                    contexts=[cdp_ctx],
+                    closed=False,
+                    close=lambda: setattr(cdp_browser, "closed", True),
+                )
+                connect_calls: list[str] = []
+                prompt_calls: list[str] = []
+
+                class _PWCM:
+                    def __enter__(self):
+                        return SimpleNamespace(
+                            chromium=SimpleNamespace(
+                                connect_over_cdp=lambda url: (connect_calls.append(url) or cdp_browser)
+                            )
+                        )
+
+                    def __exit__(self, *_a):
+                        return False
+
+                stop_executor = SimpleNamespace(
+                    execute=lambda **_kw: SimpleNamespace(
+                        should_stop=True,
+                        reason="Ready",
+                        executed_actions=(),
+                        guardrail_triggered=False,
+                        filled_fields_delta=0,
+                    )
+                )
+                runner = ApplicationRunner(
+                    config=AppConfig(
+                        gemini_api_key="test-key",
+                        chrome_profile_dir=tmp_path / "p1",
+                        chrome_cdp_url="http://127.0.0.1:9222",
+                        auto_launch_cdp_chrome=True,
+                        evaluate_only=False,
+                    ),
+                    evaluator=_FakeEvaluator({"opp_cdp": passing_eval}),  # type: ignore[arg-type]
+                    planner=SimpleNamespace(plan_step=lambda **_kw: SimpleNamespace(actions=[], status_message="Ready")),  # type: ignore[arg-type]
+                    inspector=SimpleNamespace(collect_controls=lambda p: ([SimpleNamespace(field_id="f_0")], {0: p})),  # type: ignore[arg-type]
+                    executor=stop_executor,  # type: ignore[arg-type]
+                    notifier=_StubNotifier(),
+                    input_fn=lambda p: (prompt_calls.append(p) or ""),
+                )
+                with (
+                    mock.patch("src.runner.sync_playwright", return_value=_PWCM()),
+                    mock.patch("src.runner._is_cdp_endpoint_reachable", return_value=True),
+                ):
+                    runner.run_all([opp], candidate_context=CandidateContext(profile=None, resume_text="Python"))
+
+                self.assertEqual(connect_calls, ["http://127.0.0.1:9222"])
+                self.assertFalse(cdp_ctx.closed)
+                self.assertFalse(cdp_browser.closed)
+                self.assertFalse(handoff_page.closed)
+                self.assertEqual(prompt_calls, [])
+
+            with self.subTest(case="boundary_auto_launch_detached_chrome_when_cdp_unreachable"):
+                cdp_ctx = SimpleNamespace(pages=[_FakePage()], new_page=lambda: _FakePage(), close=lambda: None)
+                cdp_browser = SimpleNamespace(contexts=[cdp_ctx], close=lambda: None)
+                popen_calls: list[tuple[list[str], dict[str, object]]] = []
+                probe_results = iter([False, True])
+
+                class _PWCM:
+                    def __enter__(self):
+                        return SimpleNamespace(
+                            chromium=SimpleNamespace(connect_over_cdp=lambda _url: cdp_browser)
+                        )
+
+                    def __exit__(self, *_a):
+                        return False
+
+                runner = ApplicationRunner(
+                    config=AppConfig(
+                        gemini_api_key="test-key",
+                        chrome_profile_dir=tmp_path / "p2",
+                        chrome_cdp_url="http://127.0.0.1:9222",
+                        auto_launch_cdp_chrome=True,
+                        evaluate_only=False,
+                    ),
+                    evaluator=_FakeEvaluator({"opp_cdp": passing_eval}),  # type: ignore[arg-type]
+                    planner=SimpleNamespace(plan_step=lambda **_kw: SimpleNamespace(actions=[], status_message="Ready")),  # type: ignore[arg-type]
+                    inspector=SimpleNamespace(collect_controls=lambda p: ([SimpleNamespace(field_id="f_0")], {0: p})),  # type: ignore[arg-type]
+                    executor=SimpleNamespace(execute=lambda **_kw: SimpleNamespace(should_stop=True, reason="Ready", executed_actions=(), guardrail_triggered=False, filled_fields_delta=0)),  # type: ignore[arg-type]
+                    notifier=_StubNotifier(),
+                    input_fn=lambda _p: "",
+                )
+                with (
+                    mock.patch("src.runner.sync_playwright", return_value=_PWCM()),
+                    mock.patch("src.runner._is_cdp_endpoint_reachable", side_effect=lambda *_a, **_kw: next(probe_results, True)),
+                    mock.patch("src.runner._resolve_chrome_executable", return_value="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                    mock.patch("src.runner.subprocess.Popen", side_effect=lambda cmd, **kw: popen_calls.append((cmd, kw))),
+                ):
+                    runner.run_all([opp], candidate_context=CandidateContext(profile=None, resume_text="Python"))
+
+                self.assertEqual(len(popen_calls), 1)
+                cmd, kw = popen_calls[0]
+                self.assertTrue(kw["start_new_session"])
+                self.assertIn("--remote-debugging-port=9222", cmd)
+                self.assertIn("--disable-blink-features=AutomationControlled", cmd)
+
+            with self.subTest(case="fallback_when_cdp_disabled_closes_context"):
+                fallback_ctx = SimpleNamespace(
+                    pages=[_FakePage()],
+                    closed=False,
+                    new_page=lambda: _FakePage(),
+                    close=lambda: setattr(fallback_ctx, "closed", True),
+                )
+
+                class _PWCM:
+                    def __enter__(self):
+                        return SimpleNamespace(
+                            chromium=SimpleNamespace(launch_persistent_context=lambda **_kw: fallback_ctx)
+                        )
+
+                    def __exit__(self, *_a):
+                        return False
+
+                runner = ApplicationRunner(
+                    config=AppConfig(
+                        gemini_api_key="test-key",
+                        chrome_profile_dir=tmp_path / "p3",
+                        chrome_cdp_url="",
+                        evaluate_only=False,
+                    ),
+                    evaluator=_FakeEvaluator({"opp_cdp": passing_eval}),  # type: ignore[arg-type]
+                    planner=SimpleNamespace(plan_step=lambda **_kw: SimpleNamespace(actions=[], status_message="Ready")),  # type: ignore[arg-type]
+                    inspector=SimpleNamespace(collect_controls=lambda p: ([SimpleNamespace(field_id="f_0")], {0: p})),  # type: ignore[arg-type]
+                    executor=SimpleNamespace(execute=lambda **_kw: SimpleNamespace(should_stop=True, reason="Ready", executed_actions=(), guardrail_triggered=False, filled_fields_delta=0)),  # type: ignore[arg-type]
+                    notifier=_StubNotifier(),
+                    input_fn=lambda _p: "",
+                )
+                with mock.patch("src.runner.sync_playwright", return_value=_PWCM()):
+                    runner.run_all([opp], candidate_context=CandidateContext(profile=None, resume_text="Python"))
+
+                self.assertTrue(fallback_ctx.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

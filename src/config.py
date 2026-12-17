@@ -27,6 +27,8 @@ DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
 DEFAULT_LOG_DIR = Path("logs")
 DEFAULT_VAULT_KEY_PATH = Path("~/.config/job-hunter/vault.key").expanduser()
 DEFAULT_VAULT_FILE_PATH = Path("~/.config/job-hunter/credentials.enc").expanduser()
+DEFAULT_CHROME_CDP_URL = "http://127.0.0.1:9222"
+DEFAULT_AUTO_LAUNCH_CDP_CHROME = True
 DEFAULT_REMOTIVE_CATEGORY = "software-dev,product,devops-sysadmin,data"
 DEFAULT_DISCOVERY_PROVIDERS: tuple[str, ...] = (
     "remotive",
@@ -72,6 +74,8 @@ class AppConfig:
     evaluate_only: bool = False
     vault_key_path: Path = DEFAULT_VAULT_KEY_PATH
     vault_file_path: Path = DEFAULT_VAULT_FILE_PATH
+    chrome_cdp_url: str = DEFAULT_CHROME_CDP_URL
+    auto_launch_cdp_chrome: bool = DEFAULT_AUTO_LAUNCH_CDP_CHROME
 
     def __post_init__(self) -> None:
         if not self.gemini_api_key.strip():
@@ -230,7 +234,18 @@ class AppConfig:
                 _parse_optional_path_env("VAULT_FILE_PATH", DEFAULT_VAULT_FILE_PATH)
                 or DEFAULT_VAULT_FILE_PATH
             ).expanduser(),
+            chrome_cdp_url=os.getenv("CHROME_CDP_URL", DEFAULT_CHROME_CDP_URL).strip(),
+            auto_launch_cdp_chrome=_parse_bool_env(
+                "AUTO_LAUNCH_CDP_CHROME", DEFAULT_AUTO_LAUNCH_CDP_CHROME
+            ),
         )
+
+
+def _parse_bool_env(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _parse_int_env(name: str, default: int) -> int:

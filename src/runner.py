@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import logging
+import shutil
+import subprocess
+import time
+import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
 
@@ -103,6 +108,7 @@ class ApplicationRunner:
         self._playwright_cm: Any = None
         self._browser_context: Any = None
         self._open_handoff_tabs: int = 0
+        self._is_cdp_attached: bool = False
 
     @property
     def last_run_stats(self) -> RunStats | None:
@@ -407,17 +413,28 @@ class ApplicationRunner:
         )
 
     def _ensure_browser_context(self) -> Any:
-        """Lazily launch or reuse the shared persistent Chrome context."""
+        """Lazily attach over CDP to detached Chrome or launch persistent Playwright context."""
         if self._browser_context is None:
             self._config.chrome_profile_dir.mkdir(parents=True, exist_ok=True)
             cm = sync_playwright()
             playwright = cm.__enter__()
+            cdp_url = (self._config.chrome_cdp_url or "").strip()
+            connect_fn = getattr(playwright.chromium, "connect_over_cdp", None)
             try:
-                context = _launch_persistent_browser(
-                    playwright,
-                    profile_dir=self._config.chrome_profile_dir,
-                    headless=self._config.headless,
-                )
+                if cdp_url and callable(connect_fn):
+                    if not _is_cdp_endpoint_reachable(cdp_url) and self._config.auto_launch_cdp_chrome:
+                        _launch_detached_cdp_chrome(cdp_url, self._config.chrome_profile_dir)
+                    browser = connect_fn(cdp_url)
+                    contexts = getattr(browser, "contexts", None) or []
+                    context = contexts[0] if contexts else browser.new_context()
+                    self._is_cdp_attached = True
+                else:
+                    context = _launch_persistent_browser(
+                        playwright,
+                        profile_dir=self._config.chrome_profile_dir,
+                        headless=self._config.headless,
+                    )
+                    self._is_cdp_attached = False
             except Exception:
                 cm.__exit__(None, None, None)
                 raise
@@ -441,25 +458,27 @@ class ApplicationRunner:
             return fresh_open[0] if fresh_open else fresh_context.new_page()
 
     def _close_shared_browser_context(self) -> None:
-        """Close the shared persistent browser context and tear down Playwright cleanly."""
+        """Detach Playwright (CDP) or close persistent browser context cleanly."""
         context = self._browser_context
         cm = self._playwright_cm
+        was_cdp = self._is_cdp_attached
         self._browser_context = None
         self._playwright_cm = None
         self._open_handoff_tabs = 0
+        self._is_cdp_attached = False
         try:
-            if context is not None:
+            if context is not None and not was_cdp:
                 context.close()
         finally:
             if cm is not None:
                 cm.__exit__(None, None, None)
 
     def _wait_and_close_handoff_tabs(self) -> None:
-        """Wait once on user Enter if handoff/challenged tabs were left open, then close Chrome."""
+        """Leave detached CDP Chrome open; otherwise wait for user Enter before closing."""
         if self._browser_context is None:
             return
         try:
-            if self._open_handoff_tabs > 0:
+            if self._open_handoff_tabs > 0 and not self._is_cdp_attached:
                 try:
                     self._input_fn(
                         "Press Enter to close Chrome after reviewing open tabs..."
@@ -835,6 +854,59 @@ def _launch_persistent_browser(
             exc,
         )
         return playwright.chromium.launch_persistent_context(**base_kwargs)
+
+
+def _is_cdp_endpoint_reachable(cdp_url: str, timeout: float = 0.5) -> bool:
+    """Return True when the Chrome DevTools ``/json/version`` endpoint responds."""
+    probe_url = f"{cdp_url.rstrip('/')}/json/version"
+    try:
+        with urllib.request.urlopen(probe_url, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def _resolve_chrome_executable() -> str | None:
+    """Locate the local Google Chrome binary on macOS or PATH."""
+    mac_chrome = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
+    if mac_chrome.is_file():
+        return str(mac_chrome)
+    for candidate in ("google-chrome", "chromium"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
+def _launch_detached_cdp_chrome(
+    cdp_url: str,
+    profile_dir: Path,
+    *,
+    wait_seconds: float = 8.0,
+) -> None:
+    """Launch Chrome as a detached session with remote debugging enabled and wait for CDP."""
+    executable = _resolve_chrome_executable()
+    if executable is None:
+        raise RuntimeError("Could not locate Google Chrome executable for detached CDP launch.")
+    port = urlparse(cdp_url).port or 9222
+    cmd = [
+        executable,
+        f"--remote-debugging-port={port}",
+        f"--user-data-dir={profile_dir.resolve()}",
+        "--disable-blink-features=AutomationControlled",
+    ]
+    subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if _is_cdp_endpoint_reachable(cdp_url):
+            return
+        time.sleep(0.2)
+    raise RuntimeError(f"Detached Chrome CDP endpoint did not become ready at {cdp_url}.")
 
 
 def _is_page_closed(page: Any) -> bool:

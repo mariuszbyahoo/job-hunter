@@ -245,7 +245,7 @@ class TestCliHelpersAndMain(unittest.TestCase):
                 )
                 self.assertEqual(bad_id_code, 1)
 
-            # Empty discovery result exits 0 cleanly.
+            # Empty discovery result exits 0 cleanly (with max-rounds=1 so no live Gemini call).
             with (
                 mock.patch.dict(
                     "os.environ",
@@ -263,6 +263,8 @@ class TestCliHelpersAndMain(unittest.TestCase):
                 empty_code = CLI.main(
                     [
                         "--discover",
+                        "--max-rounds",
+                        "1",
                         "--candidate-json",
                         str(cand_json),
                         "--seen-db",

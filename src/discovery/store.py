@@ -88,10 +88,10 @@ class SeenOpportunityStore:
             row = conn.execute(
                 """
                 SELECT 1 FROM seen_opportunities
-                WHERE normalized_url = ? OR opportunity_id = ?
+                WHERE canonical_key = ? OR normalized_url = ? OR opportunity_id = ?
                 LIMIT 1
                 """,
-                (normalized_url, opportunity.id),
+                (normalized_url, normalized_url, opportunity.id),
             ).fetchone()
             return row is not None
 

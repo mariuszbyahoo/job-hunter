@@ -18,6 +18,8 @@ from src.candidate_loader import CandidateLoader
 from src.config import AppConfig, ConfigurationError, DEFAULT_HTTP_TIMEOUT_SECONDS
 from src.discovery.base import DiscoveryConfig, normalize_opportunity_url
 from src.discovery.orchestrator import OpportunityDiscovery, build_default_providers
+from src.discovery.query_expander import QueryExpander, QueryExpansionError
+from src.discovery.search_provider import WebSearchProvider
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import OpportunityEvaluator
 from src.models import CandidateContext, Opportunity, OpportunityTypeHint
@@ -77,6 +79,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Safety cap on total opportunities evaluated per run so irrelevant feeds "
             "or API errors cannot loop indefinitely (default: 50)."
+        ),
+    )
+    discovery_group.add_argument(
+        "--max-rounds",
+        type=int,
+        default=None,
+        help=(
+            "Maximum iterative discovery + LLM query-expansion rounds per run "
+            "(default: 4)."
         ),
     )
     discovery_group.add_argument(
@@ -290,7 +301,7 @@ def build_discovery_config(
     return DiscoveryConfig(
         enabled_providers=enabled_providers,
         max_results=resolved_pool_size,
-        per_provider_limit=max(resolved_pool_size, 25),
+        per_provider_limit=max(resolved_pool_size, 50),
         ignore_seen=config.ignore_seen,
         extra_rss_feeds=profile_disc.extra_rss_feeds if profile_disc is not None else (),
         custom_queries=profile_disc.custom_queries if profile_disc is not None else (),
@@ -345,6 +356,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_steps=args.max_steps,
             target_matches=args.target_matches,
             max_evaluations=args.max_evaluations,
+            max_rounds=args.max_rounds,
             max_results=args.max_results,
             min_request_interval_seconds=args.min_request_interval,
             cv_text_path=args.cv_text,
@@ -373,6 +385,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         discovered_opportunities: list[Opportunity] = []
         manual_opportunities: list[Opportunity] = []
+        web_search_provider: WebSearchProvider | None = None
+        tried_queries: list[str] = []
 
         if use_autonomous_discovery:
             discovery_cfg = build_discovery_config(
@@ -382,6 +396,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cli_max_results=args.max_evaluations or args.max_results,
             )
             providers = build_default_providers(discovery_cfg)
+            for provider in providers:
+                if isinstance(provider, WebSearchProvider):
+                    web_search_provider = provider
+                    break
             discovery = OpportunityDiscovery(
                 providers=providers,
                 seen_store=seen_store,
@@ -393,10 +411,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"Discovering opportunities via: {', '.join(p.provider_name for p in providers)} "
                 f"(target_matches={config.target_matches}, "
                 f"max_evaluations={discovery_cfg.max_results}, "
+                f"max_rounds={config.max_rounds}, "
                 f"ignore_seen={discovery_cfg.ignore_seen})"
             )
             disc_result = discovery.discover(candidate_context)
             discovered_opportunities = disc_result.opportunities
+            if web_search_provider is not None:
+                tried_queries.extend(web_search_provider.last_queries_run)
 
             counts_str = ", ".join(
                 f"{name}={count}" for name, count in disc_result.provider_counts.items()
@@ -433,7 +454,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"No opportunity found with id='{args.opportunity_id}'."
                 )
 
-        if not opportunities:
+        if not opportunities and not (
+            use_autonomous_discovery and web_search_provider is not None and config.max_rounds > 1
+        ):
             print(
                 "No new opportunities to evaluate. "
                 "Try --ignore-seen to re-evaluate previously seen listings or pass --opportunities."
@@ -441,6 +464,47 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
 
         client = genai.Client(api_key=config.gemini_api_key)
+        next_round_provider = None
+        if use_autonomous_discovery and web_search_provider is not None and config.max_rounds > 1:
+            expander = QueryExpander(
+                client,
+                model=config.gemini_model,
+                min_request_interval_seconds=config.min_request_interval_seconds,
+            )
+            active_web_provider = web_search_provider
+
+            def _expand_next_round(round_num: int) -> list[Opportunity]:
+                try:
+                    new_queries = expander.expand(
+                        candidate_context,
+                        tried_queries=tried_queries,
+                        count=6,
+                    )
+                except QueryExpansionError as exc:
+                    logging.warning("Query expansion round %d failed: %s", round_num, exc)
+                    return []
+                if not new_queries:
+                    return []
+                tried_queries.extend(sq.query for sq in new_queries)
+                print(
+                    f"Expanded queries (round {round_num}): "
+                    + ", ".join(f"'{sq.query}'" for sq in new_queries)
+                )
+                try:
+                    return active_web_provider.discover_with_queries(
+                        new_queries,
+                        limit=max(config.max_evaluations, 25),
+                    )
+                except Exception as exc:
+                    logging.warning(
+                        "Web search failed in expansion round %d: %s",
+                        round_num,
+                        exc,
+                    )
+                    return []
+
+            next_round_provider = _expand_next_round
+
         prefilter = (
             OpportunityPreFilter(PreFilterConfig.from_candidate_context(candidate_context))
             if use_autonomous_discovery
@@ -460,7 +524,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             seen_store=seen_store,
             prefilter=prefilter,
         )
-        runner.run_all(opportunities, candidate_context=candidate_context)
+        runner.run_all(
+            opportunities,
+            candidate_context=candidate_context,
+            next_round_provider=next_round_provider,
+        )
         return 0
 
     except (ConfigurationError, OpportunitySourceError, ValueError) as exc:

@@ -12,7 +12,7 @@ from collections.abc import Callable, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
-from src.discovery.base import DEFAULT_PER_PROVIDER_LIMIT
+from src.discovery.base import DEFAULT_PER_PROVIDER_LIMIT, normalize_opportunity_url
 from src.models import CandidateContext, Opportunity, OpportunityTypeHint
 from src.sources import FeedOpportunitySource, OpportunitySourceError
 
@@ -297,6 +297,7 @@ class WeWorkRemotelyProvider:
     ) -> list[Opportunity]:
         del candidate_context
         collected: list[Opportunity] = []
+        seen_urls: set[str] = set()
         errors: list[str] = []
 
         for idx, feed_url in enumerate(self._feed_urls, start=1):
@@ -315,12 +316,19 @@ class WeWorkRemotelyProvider:
                 continue
 
             for item in items:
+                norm_url = normalize_opportunity_url(item.apply_url)
+                if norm_url and norm_url in seen_urls:
+                    continue
+                if norm_url:
+                    seen_urls.add(norm_url)
+
+                title, organization = _split_wwr_title(item.title, item.organization)
                 collected.append(
                     Opportunity(
                         id=item.id,
-                        title=item.title,
-                        organization=item.organization,
-                        apply_url=item.apply_url,
+                        title=title,
+                        organization=organization,
+                        apply_url=norm_url or item.apply_url,
                         opportunity_description=item.opportunity_description,
                         opportunity_type_hint="software_engineer",
                         location=item.location or "Remote",
@@ -333,6 +341,19 @@ class WeWorkRemotelyProvider:
         if not collected and errors:
             raise RuntimeError(f"All RSS feeds failed: {'; '.join(errors)}")
         return collected[:limit]
+
+
+def _split_wwr_title(raw_title: str, raw_org: str) -> tuple[str, str]:
+    """Extract ``(title, organization)`` from WWR's ``'Company: Role Title'`` RSS format."""
+    if raw_org and raw_org.lower() != "unknown":
+        return raw_title, raw_org
+    if ":" in raw_title:
+        org_part, title_part = raw_title.split(":", 1)
+        org_clean = org_part.strip()
+        title_clean = title_part.strip()
+        if org_clean and title_clean:
+            return title_clean, org_clean
+    return raw_title, raw_org
 
 
 def _default_feed_source(

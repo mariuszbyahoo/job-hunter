@@ -18,7 +18,21 @@ DEFAULT_PROVIDERS: tuple[str, ...] = (
     "web_search",
 )
 
-_TRACKING_QUERY_PREFIXES: tuple[str, ...] = ("utm_", "ref", "fbclid", "gclid", "mc_")
+_TRACKING_QUERY_PREFIXES: tuple[str, ...] = (
+    "utm_",
+    "ref",
+    "source",
+    "src",
+    "trk",
+    "gh_src",
+    "lever-source",
+    "fbclid",
+    "gclid",
+    "mc_",
+    "via",
+    "campaign",
+    "medium",
+)
 
 
 class OpportunityProvider(Protocol):
@@ -76,13 +90,18 @@ class DiscoveryResult:
 
 
 def normalize_opportunity_url(raw_url: str) -> str:
-    """Normalize a listing URL for reliable cross-provider deduplication."""
+    """Normalize a listing URL for reliable cross-provider deduplication.
+
+    Lowercases scheme and host, strips leading ``www.``, removes tracking query
+    parameters (``utm_*``, ``ref``, ``source``, etc.), drops fragments, and
+    strips trailing slashes.
+    """
     cleaned = raw_url.strip()
     if not cleaned:
         return ""
     parts = urlsplit(cleaned)
     scheme = parts.scheme.lower()
-    netloc = parts.netloc.lower()
+    netloc = parts.netloc.lower().removeprefix("www.")
     path = parts.path.rstrip("/") or "/"
     filtered_query = [
         (k, v)

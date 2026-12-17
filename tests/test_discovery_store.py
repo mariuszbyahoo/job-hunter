@@ -28,6 +28,30 @@ class TestSeenOpportunityStore(unittest.TestCase):
         url_b = "https://example.com/jobs/123"
         self.assertEqual(normalize_opportunity_url(url_a), normalize_opportunity_url(url_b))
 
+    def test_wwr_url_variants_are_recognized_as_same_opportunity(self) -> None:
+        clean_url = "https://weworkremotely.com/remote-jobs/g-p-software-engineer-ii"
+        rss_utm_url = (
+            "https://weworkremotely.com/remote-jobs/g-p-software-engineer-ii"
+            "?utm_source=rss&utm_medium=feed"
+        )
+        www_source_url = (
+            "HTTPS://www.weworkremotely.com/remote-jobs/g-p-software-engineer-ii/"
+            "?source=newsletter&ref=top#section"
+        )
+
+        self.assertEqual(normalize_opportunity_url(rss_utm_url), clean_url)
+        self.assertEqual(normalize_opportunity_url(www_source_url), clean_url)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            first = _make_opp("wwr_1", clean_url, "G-P: Software Engineer II")
+            second = _make_opp("wwr_2", rss_utm_url, "G-P: Software Engineer II")
+            third = _make_opp("wwr_3", www_source_url, "Software Engineer II")
+
+            store.mark_seen(first, fit_score=75, decision="pass")
+            self.assertTrue(store.is_seen(second))
+            self.assertTrue(store.is_seen(third))
+
     def test_persists_seen_urls_and_ids_across_reopens(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db_path = Path(tmp_dir) / ".cache" / "seen.db"

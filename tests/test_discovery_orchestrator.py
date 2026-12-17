@@ -249,6 +249,38 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
             self.assertEqual(len(items), 1)
             self.assertEqual(items[0].source_name, "weworkremotely")
 
+    def test_weworkremotely_deduplicates_overlapping_feeds_and_extracts_company(self) -> None:
+        ctx = _sample_context()
+        feed_1_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><item>
+          <title>G-P: Software Engineer II</title>
+          <link>https://weworkremotely.com/remote-jobs/g-p-software-engineer-ii?utm_source=rss&amp;utm_medium=feed</link>
+          <description>Build cloud platform APIs in Python and .NET.</description>
+        </item></channel></rss>"""
+        feed_2_xml = """<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><item>
+          <title>G-P: Software Engineer II</title>
+          <link>https://weworkremotely.com/remote-jobs/g-p-software-engineer-ii</link>
+          <description>Build cloud platform APIs in Python and .NET.</description>
+        </item></channel></rss>"""
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            f1 = Path(tmp_dir) / "f1.rss"
+            f2 = Path(tmp_dir) / "f2.rss"
+            f1.write_text(feed_1_xml, encoding="utf-8")
+            f2.write_text(feed_2_xml, encoding="utf-8")
+
+            provider = WeWorkRemotelyProvider(
+                feed_urls=(str(f1), str(f2)),
+                feed_source_factory=lambda url, name, timeout: FeedOpportunitySource(
+                    url, source_name=name, timeout_seconds=timeout
+                ),
+            )
+            items = provider.discover(ctx, limit=10)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].organization, "G-P")
+            self.assertEqual(items[0].title, "Software Engineer II")
+
     def test_web_search_provider_isolates_failed_queries_and_preserves_gig_hints(self) -> None:
         ctx = _sample_context()
         call_count = 0

@@ -11,6 +11,7 @@ DEFAULT_MIN_SCORE = 70
 DEFAULT_MAX_STEPS = 8
 DEFAULT_TARGET_MATCHES = 10
 DEFAULT_MAX_EVALUATIONS = 50
+DEFAULT_MAX_ROUNDS = 4
 DEFAULT_MAX_RESULTS = 50
 DEFAULT_MIN_REQUEST_INTERVAL_SECONDS = 4.5
 DEFAULT_EVALUATION_TEMPERATURE = 0.15
@@ -50,6 +51,7 @@ class AppConfig:
     max_steps: int = DEFAULT_MAX_STEPS
     target_matches: int = DEFAULT_TARGET_MATCHES
     max_evaluations: int = DEFAULT_MAX_EVALUATIONS
+    max_rounds: int = DEFAULT_MAX_ROUNDS
     max_results: int = DEFAULT_MAX_RESULTS
     min_request_interval_seconds: float = DEFAULT_MIN_REQUEST_INTERVAL_SECONDS
     cv_text_path: Path | None = DEFAULT_CV_TEXT_PATH
@@ -83,6 +85,8 @@ class AppConfig:
             raise ConfigurationError(
                 f"max_evaluations must be at least 1, got {self.max_evaluations}."
             )
+        if self.max_rounds < 1:
+            raise ConfigurationError(f"max_rounds must be at least 1, got {self.max_rounds}.")
         if self.max_results < 1:
             raise ConfigurationError(
                 f"max_results must be at least 1, got {self.max_results}."
@@ -102,6 +106,7 @@ class AppConfig:
         max_steps: int | None = None,
         target_matches: int | None = None,
         max_evaluations: int | None = None,
+        max_rounds: int | None = None,
         max_results: int | None = None,
         min_request_interval_seconds: float | None = None,
         cv_text_path: Path | None = None,
@@ -149,6 +154,11 @@ class AppConfig:
                 "MAX_EVALUATIONS",
                 resolved_max_results,
             )
+        resolved_max_rounds = (
+            max_rounds
+            if max_rounds is not None
+            else _parse_int_env("MAX_ROUNDS", DEFAULT_MAX_ROUNDS)
+        )
         resolved_min_interval = (
             min_request_interval_seconds
             if min_request_interval_seconds is not None
@@ -178,6 +188,7 @@ class AppConfig:
             max_steps=resolved_max_steps,
             target_matches=resolved_target_matches,
             max_evaluations=resolved_max_evaluations,
+            max_rounds=resolved_max_rounds,
             max_results=resolved_max_results,
             min_request_interval_seconds=resolved_min_interval,
             cv_text_path=cv_text_path if cv_text_path is not None else env_cv_text,

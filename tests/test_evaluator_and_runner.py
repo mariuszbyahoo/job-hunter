@@ -424,6 +424,55 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.evaluated, 1)
             self.assertEqual(runner.last_run_stats.qualified, 1)
 
+    def test_runner_blocks_duplicate_wwr_url_within_same_run_even_with_ignore_seen(
+        self,
+    ) -> None:
+        wwr_clean = Opportunity(
+            id="wwr_1",
+            title="Software Engineer II",
+            organization="G-P",
+            apply_url="https://weworkremotely.com/remote-jobs/g-p-software-engineer-ii",
+            opportunity_description="Build backend services.",
+            source_name="weworkremotely",
+        )
+        wwr_utm = Opportunity(
+            id="wwr_2",
+            title="Software Engineer II",
+            organization="G-P",
+            apply_url="https://weworkremotely.com/remote-jobs/g-p-software-engineer-ii?utm_source=rss&utm_medium=feed",
+            opportunity_description="Build backend services.",
+            source_name="weworkremotely",
+        )
+
+        eval_map: dict[str, OpportunityEvaluation | Exception] = {
+            "wwr_1": OpportunityEvaluation(
+                fit_score=78,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Good fit.",
+            ),
+            "wwr_2": AssertionError("Duplicate WWR URL variant must not be evaluated twice"),
+        }
+        runner = ApplicationRunner(
+            config=AppConfig(
+                gemini_api_key="test-key",
+                ignore_seen=True,
+                evaluate_only=True,
+            ),
+            evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+            planner=None,  # type: ignore[arg-type]
+            inspector=None,  # type: ignore[arg-type]
+            executor=None,  # type: ignore[arg-type]
+            notifier=_StubNotifier(),
+        )
+        summaries = runner.run_all(
+            [wwr_clean, wwr_utm],
+            candidate_context=CandidateContext(profile=None, resume_text="Backend engineer"),
+        )
+        self.assertEqual([s.opportunity.id for s in summaries], ["wwr_1"])
+        assert runner.last_run_stats is not None
+        self.assertEqual(runner.last_run_stats.duplicates, 1)
+
     def test_runner_continues_after_evaluation_error_without_marking_failed_item_seen(
         self,
     ) -> None:

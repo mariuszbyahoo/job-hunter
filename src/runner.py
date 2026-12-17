@@ -12,6 +12,7 @@ from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
+from src.discovery.base import normalize_opportunity_url
 from src.discovery.deduplicator import NearDuplicateDetector
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import EvaluationError, OpportunityEvaluator, passes_application_gate
@@ -46,6 +47,7 @@ class RunStats:
     stop_reason: str
     prefiltered: int = 0
     duplicates: int = 0
+    rounds_run: int = 1
 
 
 class ApplicationRunner:
@@ -85,12 +87,13 @@ class ApplicationRunner:
         opportunities: Sequence[Opportunity],
         *,
         candidate_context: CandidateContext,
+        next_round_provider: Callable[[int], Sequence[Opportunity]] | None = None,
     ) -> list[OpportunityRunSummary]:
-        """Evaluate opportunities until ``target_matches`` are collected or safety cap is reached."""
+        """Evaluate opportunities across optional expansion rounds until target or safety cap."""
         summaries: list[OpportunityRunSummary] = []
-        total = len(opportunities)
         target_matches = self._config.target_matches
         max_evaluations = self._config.max_evaluations
+        max_rounds = self._config.max_rounds
 
         qualified = 0
         rejected = 0
@@ -98,7 +101,8 @@ class ApplicationRunner:
         prefiltered = 0
         duplicates = 0
         attempts = 0
-        consumed = 0
+        unprocessed = 0
+        rounds_run = 1
         stop_reason = "Exhausted all available opportunities."
 
         initial_fps = (
@@ -107,137 +111,189 @@ class ApplicationRunner:
             else ()
         )
         twin_detector = NearDuplicateDetector(initial_fingerprints=initial_fps)
+        seen_urls_in_run: set[str] = set()
 
-        for idx, opportunity in enumerate(opportunities, start=1):
-            if qualified >= target_matches:
-                stop_reason = (
-                    f"Reached target of {target_matches} qualified opportunities "
-                    "(should_apply=True)."
-                )
-                break
-            if attempts >= max_evaluations:
-                stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
-                break
+        current_batch: list[Opportunity] = list(opportunities)
+        round_num = 1
 
-            consumed += 1
+        while True:
+            rounds_run = round_num
+            batch_total = len(current_batch)
+            batch_consumed = 0
+            stopped_early = False
 
-            # 1. Early normalized URL / ID check against persistent DB before any processing.
-            if (
-                self._seen_store is not None
-                and not self._config.ignore_seen
-                and self._seen_store.is_seen(opportunity)
-            ):
-                duplicates += 1
-                logger.info(
-                    "Skipping already-seen URL/ID '%s' (%s).",
-                    opportunity.title,
-                    opportunity.apply_url,
-                )
-                print(
-                    f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
-                    "(reason=already seen URL/ID in database)"
-                )
-                continue
-
-            # 2. Near-duplicate ("twin") check against DB fingerprints and earlier items in batch.
-            dup_match = twin_detector.find_duplicate(opportunity)
-            if dup_match.is_duplicate:
-                duplicates += 1
-                logger.info(
-                    "Skipping near-duplicate '%s' (%s): %s",
-                    opportunity.title,
-                    opportunity.organization,
-                    dup_match.reason,
-                )
-                print(
-                    f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
-                    f"(reason={dup_match.reason})"
-                )
-                if self._seen_store is not None:
-                    self._seen_store.mark_seen(
-                        opportunity,
-                        fit_score=None,
-                        decision="duplicate",
+            for idx, opportunity in enumerate(current_batch, start=1):
+                if qualified >= target_matches:
+                    stop_reason = (
+                        f"Reached target of {target_matches} qualified opportunities "
+                        "(should_apply=True)."
                     )
-                continue
+                    stopped_early = True
+                    break
+                if attempts >= max_evaluations:
+                    stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+                    stopped_early = True
+                    break
 
-            twin_detector.remember(opportunity)
+                batch_consumed += 1
+                norm_url = normalize_opportunity_url(opportunity.apply_url)
 
-            # 3. Deterministic local pre-filter (languages, locations, non-coding roles).
-            if self._prefilter is not None:
-                decision = self._prefilter.evaluate(opportunity)
-                if not decision.allowed:
-                    prefiltered += 1
+                # 1. In-run normalized URL guard (works even with --ignore-seen or no DB).
+                if norm_url and norm_url in seen_urls_in_run:
+                    duplicates += 1
                     logger.info(
-                        "Pre-filtered '%s' (%s): %s",
+                        "Skipping duplicate URL in current run '%s' (%s).",
                         opportunity.title,
-                        opportunity.id,
-                        decision.reason,
+                        norm_url,
                     )
                     print(
-                        f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
-                        f"(reason={decision.reason})"
+                        f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                        "(reason=duplicate normalized URL in current run)"
+                    )
+                    continue
+
+                # 2. Early normalized URL / ID check against persistent DB before any processing.
+                if (
+                    self._seen_store is not None
+                    and not self._config.ignore_seen
+                    and self._seen_store.is_seen(opportunity)
+                ):
+                    duplicates += 1
+                    logger.info(
+                        "Skipping already-seen URL/ID '%s' (%s).",
+                        opportunity.title,
+                        opportunity.apply_url,
+                    )
+                    print(
+                        f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                        "(reason=already seen URL/ID in database)"
+                    )
+                    continue
+
+                # 3. Near-duplicate ("twin") check against DB fingerprints and earlier items in batch.
+                dup_match = twin_detector.find_duplicate(opportunity)
+                if dup_match.is_duplicate:
+                    duplicates += 1
+                    logger.info(
+                        "Skipping near-duplicate '%s' (%s): %s",
+                        opportunity.title,
+                        opportunity.organization,
+                        dup_match.reason,
+                    )
+                    print(
+                        f"[DUPLICATE SKIP] {opportunity.title} — {opportunity.organization} "
+                        f"(reason={dup_match.reason})"
                     )
                     if self._seen_store is not None:
                         self._seen_store.mark_seen(
                             opportunity,
                             fit_score=None,
-                            decision="prefiltered",
+                            decision="duplicate",
                         )
                     continue
 
-            print(f"\n{'=' * 72}")
-            print(
-                f"[{idx}/{total}] {opportunity.title} — {opportunity.organization} "
-                f"(qualified {qualified}/{target_matches})"
-            )
-            print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
-            print(f"{'=' * 72}")
+                if norm_url:
+                    seen_urls_in_run.add(norm_url)
+                twin_detector.remember(opportunity)
 
-            attempts += 1
-            try:
-                summary = self.run_single(
-                    opportunity=opportunity,
-                    candidate_context=candidate_context,
-                )
-                summaries.append(summary)
-                if passes_application_gate(summary.evaluation, self._config.min_score):
-                    qualified += 1
-                else:
-                    rejected += 1
-            except EvaluationError as exc:
-                # Do not mark failed evaluations as seen so transient errors can be retried later.
-                failed += 1
-                logger.error(
-                    "Evaluation failed for '%s' (%s); skipping without marking as seen: %s",
-                    opportunity.title,
-                    opportunity.id,
-                    exc,
-                )
+                # 4. Deterministic local pre-filter (languages, locations, non-coding roles).
+                if self._prefilter is not None:
+                    decision = self._prefilter.evaluate(opportunity)
+                    if not decision.allowed:
+                        prefiltered += 1
+                        logger.info(
+                            "Pre-filtered '%s' (%s): %s",
+                            opportunity.title,
+                            opportunity.id,
+                            decision.reason,
+                        )
+                        print(
+                            f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
+                            f"(reason={decision.reason})"
+                        )
+                        if self._seen_store is not None:
+                            self._seen_store.mark_seen(
+                                opportunity,
+                                fit_score=None,
+                                decision="prefiltered",
+                            )
+                        continue
+
+                print(f"\n{'=' * 72}")
                 print(
-                    f"\n[ERROR] Evaluation failed for '{opportunity.title}' "
-                    f"(left unseen for future retry): {exc}"
+                    f"[Round {round_num} | {idx}/{batch_total}] "
+                    f"{opportunity.title} — {opportunity.organization} "
+                    f"(qualified {qualified}/{target_matches})"
                 )
+                print(f"Source: {opportunity.source_name} | URL: {opportunity.apply_url}")
+                print(f"{'=' * 72}")
 
-            if qualified >= target_matches:
-                stop_reason = (
-                    f"Reached target of {target_matches} qualified opportunities "
-                    "(should_apply=True)."
-                )
+                attempts += 1
+                try:
+                    summary = self.run_single(
+                        opportunity=opportunity,
+                        candidate_context=candidate_context,
+                    )
+                    summaries.append(summary)
+                    if passes_application_gate(summary.evaluation, self._config.min_score):
+                        qualified += 1
+                    else:
+                        rejected += 1
+                except EvaluationError as exc:
+                    # Do not mark failed evaluations as seen so transient errors can be retried later.
+                    failed += 1
+                    logger.error(
+                        "Evaluation failed for '%s' (%s); skipping without marking as seen: %s",
+                        opportunity.title,
+                        opportunity.id,
+                        exc,
+                    )
+                    print(
+                        f"\n[ERROR] Evaluation failed for '{opportunity.title}' "
+                        f"(left unseen for future retry): {exc}"
+                    )
+
+                if qualified >= target_matches:
+                    stop_reason = (
+                        f"Reached target of {target_matches} qualified opportunities "
+                        "(should_apply=True)."
+                    )
+                    stopped_early = True
+                    break
+                if attempts >= max_evaluations and (idx < batch_total or next_round_provider is not None):
+                    stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+                    stopped_early = True
+                    break
+
+            unprocessed = max(0, batch_total - batch_consumed)
+            if stopped_early or next_round_provider is None:
                 break
-            if attempts >= max_evaluations and idx < total:
-                stop_reason = f"Reached safety cap of {max_evaluations} total evaluations."
+
+            if round_num >= max_rounds:
+                stop_reason = f"Reached safety cap of {max_rounds} discovery rounds."
                 break
+
+            round_num += 1
+            print(
+                f"\n--- Expanding search queries for discovery round {round_num}/{max_rounds} "
+                f"(qualified {qualified}/{target_matches}) ---"
+            )
+            next_batch = list(next_round_provider(round_num))
+            if not next_batch:
+                stop_reason = "No additional unseen opportunities found after query expansion."
+                break
+            current_batch = next_batch
 
         stats = RunStats(
             evaluated=qualified + rejected,
             qualified=qualified,
             rejected=rejected,
             failed=failed,
-            unprocessed=max(0, total - consumed),
+            unprocessed=unprocessed,
             stop_reason=stop_reason,
             prefiltered=prefiltered,
             duplicates=duplicates,
+            rounds_run=rounds_run,
         )
         self._last_run_stats = stats
         _print_run_summary(stats)
@@ -466,8 +522,9 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r evaluated=%d qualified=%d rejected=%d prefiltered=%d duplicates=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d prefiltered=%d duplicates=%d failed=%d unprocessed=%d",
         stats.stop_reason,
+        stats.rounds_run,
         stats.evaluated,
         stats.qualified,
         stats.rejected,
@@ -480,7 +537,7 @@ def _print_run_summary(stats: RunStats) -> None:
     print("RUN SUMMARY")
     print(f"Stop Reason : {stats.stop_reason}")
     print(
-        f"Evaluated   : {stats.evaluated} "
+        f"Rounds / Eval: {stats.rounds_run} round(s) | Evaluated: {stats.evaluated} "
         f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
         f"Pre-filtered: {stats.prefiltered} | Duplicates: {stats.duplicates} | "
         f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"

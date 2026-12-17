@@ -7,12 +7,12 @@ import json
 import logging
 import time
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from src.discovery.base import DEFAULT_PER_PROVIDER_LIMIT
-from src.discovery.query_builder import build_search_queries
+from src.discovery.base import DEFAULT_PER_PROVIDER_LIMIT, normalize_opportunity_url
+from src.discovery.query_builder import SearchQuery, build_search_queries
 from src.models import CandidateContext, Opportunity
 
 logger = logging.getLogger(__name__)
@@ -295,10 +295,16 @@ class WebSearchProvider:
         self._query_delay_seconds = max(0.0, query_delay_seconds)
         self._sleep_fn = sleep_fn
         self._search_backend = search_backend
+        self._last_queries_run: list[str] = []
 
     @property
     def provider_name(self) -> str:
         return "web_search"
+
+    @property
+    def last_queries_run(self) -> tuple[str, ...]:
+        """Return search queries executed in the most recent discovery call."""
+        return tuple(self._last_queries_run)
 
     def discover(
         self,
@@ -311,14 +317,25 @@ class WebSearchProvider:
             custom_queries=self._custom_queries,
             max_queries=self._max_queries,
         )
+        return self.discover_with_queries(queries, limit=limit)
+
+    def discover_with_queries(
+        self,
+        queries: Sequence[SearchQuery],
+        *,
+        limit: int = DEFAULT_PER_PROVIDER_LIMIT,
+    ) -> list[Opportunity]:
+        """Execute an explicit list of ``SearchQuery`` objects against allowed search engines."""
         if not queries:
             return []
 
+        self._last_queries_run = [sq.query for sq in queries]
         backend = self._resolve_backend()
         per_query_limit = max(2, (limit + len(queries) - 1) // len(queries))
         # Over-fetch slightly so filtering out ad/search links does not starve real postings.
         raw_fetch_limit = per_query_limit + 2
         opportunities: list[Opportunity] = []
+        seen_urls: set[str] = set()
         failed_queries = 0
         filtered_noisy = 0
 
@@ -343,14 +360,19 @@ class WebSearchProvider:
                     filtered_noisy += 1
                     logger.debug("Filtered noisy/ad search URL: %s", hit.url)
                     continue
+                norm_url = normalize_opportunity_url(hit.url)
+                if norm_url and norm_url in seen_urls:
+                    continue
+                if norm_url:
+                    seen_urls.add(norm_url)
                 domain = urlsplit(hit.url).netloc or "Web"
-                opp_id = f"web_{hashlib.sha256(hit.url.encode('utf-8')).hexdigest()[:12]}"
+                opp_id = f"web_{hashlib.sha256((norm_url or hit.url).encode('utf-8')).hexdigest()[:12]}"
                 opportunities.append(
                     Opportunity(
                         id=opp_id,
                         title=hit.title,
                         organization=domain,
-                        apply_url=hit.url,
+                        apply_url=norm_url or hit.url,
                         opportunity_description=(
                             f"Discovered via query: {search_query.query}\n\n"
                             f"{hit.title}\n{hit.snippet}"

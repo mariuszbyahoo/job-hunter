@@ -91,25 +91,35 @@ class DevRagService:
         )
 
 
+def _resolve_mcp_server_class() -> type[Any]:
+    """Import ``MCPServer`` (mcp >= 2.x) with fallback to ``FastMCP`` (mcp 1.x)."""
+    try:
+        from mcp.server.mcpserver import MCPServer
+
+        return MCPServer
+    except ImportError:
+        pass
+
+    try:
+        from mcp.server.fastmcp import FastMCP
+
+        return FastMCP
+    except ImportError as exc:
+        raise RuntimeError(
+            "The 'mcp' package is required to run dev_rag_mcp.py. "
+            "Install dependencies with: pip install -r requirements.txt"
+        ) from exc
+
+
 def create_mcp_server(
     *,
     service: DevRagService | None = None,
     fastmcp_cls: type[Any] | None = None,
 ) -> Any:
-    """Create and configure the ``FastMCP('job-hunter-dev-rag')`` server with 3 RAG tools."""
+    """Create and configure the ``job-hunter-dev-rag`` MCP server with 3 RAG tools."""
     active_service = service or DevRagService()
-
-    if fastmcp_cls is None:
-        try:
-            from mcp.server.fastmcp import FastMCP
-        except ImportError as exc:
-            raise RuntimeError(
-                "The 'mcp' package is required to run dev_rag_mcp.py. "
-                "Install dependencies with: pip install -r requirements.txt"
-            ) from exc
-        mcp = FastMCP(MCP_SERVER_NAME)
-    else:
-        mcp = fastmcp_cls(MCP_SERVER_NAME)
+    server_cls = fastmcp_cls if fastmcp_cls is not None else _resolve_mcp_server_class()
+    mcp = server_cls(MCP_SERVER_NAME)
 
     @mcp.tool()
     def search_project(

@@ -169,6 +169,15 @@ class TestDevRagMcpServer(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(created_server.run_transports, ["stdio"])
 
+    def test_create_mcp_server_works_with_installed_mcp_sdk(self) -> None:
+        service = DevRagService(
+            config=DevRagConfig(project_root=Path(".")),
+            indexer=_FakeIndexer(IndexStats(0, 0, 0, 0, 0)),  # type: ignore[arg-type]
+            retriever=_FakeRetriever([]),  # type: ignore[arg-type]
+        )
+        server = create_mcp_server(service=service)
+        self.assertEqual(server.name, "job-hunter-dev-rag")
+
 
 if __name__ == "__main__":
     unittest.main()

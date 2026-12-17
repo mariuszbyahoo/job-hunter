@@ -124,12 +124,6 @@ class ApplicationRunner:
                         f"[PRE-FILTER SKIP] {opportunity.title} — {opportunity.organization} "
                         f"(reason={decision.reason})"
                     )
-                    if self._seen_store is not None:
-                        self._seen_store.mark_seen(
-                            opportunity,
-                            fit_score=None,
-                            decision=f"prefilter_{decision.category or 'skip'}",
-                        )
                     continue
 
             print(f"\n{'=' * 72}")
@@ -201,12 +195,12 @@ class ApplicationRunner:
             min_score=self._config.min_score,
         )
         passed_gate = passes_application_gate(evaluation, self._config.min_score)
-        if self._seen_store is not None:
-            # Persist after evaluation succeeds so interrupted runs do not drop un-evaluated items.
+        if self._seen_store is not None and passed_gate:
+            # Persist only qualified opportunities (should_apply=True & fit_score >= min_score).
             self._seen_store.mark_seen(
                 opportunity,
                 fit_score=evaluation.fit_score,
-                decision="pass" if passed_gate else "reject",
+                decision="pass",
             )
         _print_evaluation_report(evaluation, min_score=self._config.min_score)
 

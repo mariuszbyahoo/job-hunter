@@ -14,7 +14,7 @@ DEFAULT_SEEN_DB_PATH = Path(".cache/seen_opportunities.db")
 
 
 class SeenOpportunityStore:
-    """Persists evaluated opportunity URLs and IDs so listings are not re-evaluated."""
+    """Persists qualified opportunity URLs and IDs so accepted listings are not duplicated."""
 
     def __init__(self, db_path: Path = DEFAULT_SEEN_DB_PATH) -> None:
         self._db_path = db_path

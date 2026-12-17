@@ -278,9 +278,60 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.prefiltered, 2)
             self.assertEqual(runner.last_run_stats.evaluated, 1)
             self.assertEqual(runner.last_run_stats.qualified, 1)
-            # Pre-filtered items are persisted as seen so they aren't re-fetched repeatedly.
-            self.assertTrue(store.is_seen(german_opp))
-            self.assertTrue(store.is_seen(pm_opp))
+            # Only qualified (should_apply=True) opportunities are persisted in SQLite.
+            self.assertFalse(store.is_seen(german_opp))
+            self.assertFalse(store.is_seen(pm_opp))
+            self.assertTrue(store.is_seen(good_opp))
+            self.assertEqual(store.count(), 1)
+
+    def test_runner_persists_only_qualified_opportunities_in_seen_store(self) -> None:
+        opp_pass = _make_opportunity("opp_pass", "https://example.com/pass", "Senior .NET Engineer")
+        opp_reject = _make_opportunity("opp_reject", "https://example.com/reject", "Java Engineer")
+        opp_error = _make_opportunity("opp_error", "https://example.com/error", "Python Engineer")
+
+        eval_map: dict[str, OpportunityEvaluation | Exception] = {
+            "opp_pass": OpportunityEvaluation(
+                fit_score=88,
+                opportunity_type="software_engineer",
+                should_apply=True,
+                summary="Strong fit.",
+            ),
+            "opp_reject": OpportunityEvaluation(
+                fit_score=42,
+                opportunity_type="software_engineer",
+                should_apply=False,
+                summary="Weak stack match.",
+            ),
+            "opp_error": EvaluationError("503 UNAVAILABLE"),
+        }
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+            config = AppConfig(
+                gemini_api_key="test-key",
+                min_score=70,
+                target_matches=10,
+                max_evaluations=10,
+                evaluate_only=True,
+            )
+            runner = ApplicationRunner(
+                config=config,
+                evaluator=_FakeEvaluator(eval_map),  # type: ignore[arg-type]
+                planner=None,  # type: ignore[arg-type]
+                inspector=None,  # type: ignore[arg-type]
+                executor=None,  # type: ignore[arg-type]
+                notifier=_StubNotifier(),
+                seen_store=store,
+            )
+            runner.run_all(
+                [opp_pass, opp_reject, opp_error],
+                candidate_context=CandidateContext(profile=None, resume_text=".NET and Python"),
+            )
+
+            self.assertTrue(store.is_seen(opp_pass))
+            self.assertFalse(store.is_seen(opp_reject))
+            self.assertFalse(store.is_seen(opp_error))
+            self.assertEqual(store.count(), 1)
 
     def test_runner_continues_after_evaluation_error_without_marking_failed_item_seen(
         self,
@@ -580,7 +631,9 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.rejected, 1)
             self.assertEqual(runner.last_run_stats.unprocessed, 3)
             self.assertTrue(store.is_seen(opportunities[0]))
+            self.assertFalse(store.is_seen(opportunities[1]))
             self.assertTrue(store.is_seen(opportunities[2]))
+            self.assertEqual(store.count(), 2)
             # Unprocessed opportunities stay unseen for the next run.
             self.assertFalse(store.is_seen(opportunities[3]))
 
@@ -632,8 +685,11 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertEqual(runner.last_run_stats.failed, 1)
             self.assertEqual(runner.last_run_stats.unprocessed, 2)
             self.assertIn("safety cap", runner.last_run_stats.stop_reason.lower())
-            self.assertFalse(store.is_seen(opportunities[1]))  # errored item left unseen
-            self.assertFalse(store.is_seen(opportunities[3]))  # unreached item left unseen
+            self.assertFalse(store.is_seen(opportunities[0]))  # rejected item not stored
+            self.assertFalse(store.is_seen(opportunities[1]))  # errored item not stored
+            self.assertFalse(store.is_seen(opportunities[2]))  # rejected item not stored
+            self.assertFalse(store.is_seen(opportunities[3]))  # unreached item not stored
+            self.assertEqual(store.count(), 0)
 
 
 if __name__ == "__main__":

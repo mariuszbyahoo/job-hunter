@@ -1,7 +1,5 @@
-chromadb>=0.6.0
 ddgs>=9.0.0
 google-genai>=1.10.0
-mcp>=1.6.0
 playwright>=1.50.0
 pydantic>=2.10.0
 pypdf>=5.0.0

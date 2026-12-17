@@ -159,34 +159,27 @@ class MyGigBoardProvider:
         return []
 ```
 
-## Local Development RAG (MCP Server)
+## Local Development RAG & Triage (MCP Server)
 
-`job-hunter` includes a local **Development RAG** MCP server (`tools/dev_rag_mcp.py`) powered by embedded **ChromaDB** (`PersistentClient` in `.cache/dev_rag_chroma/`) and **FastMCP** over `stdio` (zero external API keys or Gemini quota required). It indexes `src/`, `tests/`, `docs/SYSTEM_REFERENCE.md`, `AGENTS.md`, and `logs/*.log` incrementally via SHA-256 hashes while strictly excluding `.env`, `pw_chrome_profile/`, `candidate.json`, `*.pdf`, and `*.db`.
+`job-hunter` is configured as a project profile (`profiles/job-hunter.yaml`) inside the standalone **`sdlc-rag-mcp`** server (`../sdlc-rag-mcp/server.py`), which provides symbol-aware semantic search (`search_project`), deterministic log diagnostics (`summarize_log_issues`), incremental ChromaDB indexing (`reindex_project`), Gemini log triage (`triage_logs`), read-only SQLite audits (`query_project_state`), fix suggestions, regression test drafting, and runbook memory.
 
-Exposed MCP tools:
-- `search_project(query, source_types=None, top_k=6)` — symbol-aware hybrid semantic search over code, tests, docs, and logs.
-- `summarize_log_issues(limit_files=5)` — deterministic parser summarizing dead/404/410 domains, Cloudflare hits, HTTP 429/503 counts, top pre-filter reasons, and run totals.
-- `reindex_project()` — incremental SHA-256 re-index returning added/updated/deleted/unchanged chunk stats.
-
-Register the MCP server in Antigravity:
+Register `sdlc-rag-mcp` in Antigravity (`~/.gemini/config/mcp_config.json`):
 
 ```json
 {
   "mcpServers": {
-    "job-hunter-dev-rag": {
-      "command": "/Users/mariuszbudzisz/dev/job-hunter/.venv/bin/python",
+    "sdlc-rag-mcp": {
+      "command": "/Users/mariuszbudzisz/dev/sdlc-rag-mcp/.venv/bin/python",
       "args": [
-        "/Users/mariuszbudzisz/dev/job-hunter/tools/dev_rag_mcp.py"
-      ]
+        "/Users/mariuszbudzisz/dev/sdlc-rag-mcp/server.py"
+      ],
+      "env": {
+        "GEMINI_API_KEY": "YOUR_GEMINI_API_KEY",
+        "GEMINI_MODEL": "gemini-2.5-flash"
+      }
     }
   }
 }
-```
-
-Build or refresh the local vector index directly from the terminal:
-
-```bash
-python tools/dev_rag_mcp.py --reindex-only
 ```
 
 ## Running Unit Tests

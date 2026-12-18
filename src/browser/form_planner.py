@@ -3,17 +3,33 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from google import genai
 from google.genai import types
 
-from src.config import DEFAULT_GEMINI_MODEL, DEFAULT_PLANNER_TEMPERATURE
+from src.config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_MIN_REQUEST_INTERVAL_SECONDS,
+    DEFAULT_PLANNER_TEMPERATURE,
+)
+from src.evaluator import (
+    DEFAULT_EVALUATION_MAX_ATTEMPTS,
+    DEFAULT_MAX_RETRY_DELAY_SECONDS,
+    DEFAULT_RETRY_BACKOFF_SECONDS,
+    RETRY_DELAY_BUFFER_SECONDS,
+    extract_retry_delay_seconds,
+    is_transient_api_error,
+)
 from src.models import CandidateContext, ControlMetadata, Opportunity
 from src.schemas import OpportunityEvaluation, StepPlan
 from src.vault import normalize_domain
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_PLAYBOOK_PATH = Path(".cache/domain_playbooks.json")
 _SECRET_NOTE_RE = re.compile(
@@ -56,10 +72,23 @@ class FormPlanner:
         *,
         model: str = DEFAULT_GEMINI_MODEL,
         temperature: float = DEFAULT_PLANNER_TEMPERATURE,
+        max_attempts: int = DEFAULT_EVALUATION_MAX_ATTEMPTS,
+        base_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+        min_request_interval_seconds: float = DEFAULT_MIN_REQUEST_INTERVAL_SECONDS,
+        max_retry_delay_seconds: float = DEFAULT_MAX_RETRY_DELAY_SECONDS,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._client = client
         self._model = model
         self._temperature = temperature
+        self._max_attempts = max(1, max_attempts)
+        self._base_backoff_seconds = base_backoff_seconds
+        self._min_request_interval_seconds = min_request_interval_seconds
+        self._max_retry_delay_seconds = max_retry_delay_seconds
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        self._last_request_at: float | None = None
 
     def plan_step(
         self,
@@ -84,20 +113,7 @@ class FormPlanner:
             vault_has_credentials_for_domain=vault_has_credentials_for_domain,
         )
         image_part = types.Part.from_bytes(data=screenshot_bytes, mime_type="image/png")
-
-        try:
-            response = self._client.models.generate_content(
-                model=self._model,
-                contents=[image_part, prompt],
-                config=types.GenerateContentConfig(
-                    system_instruction=_PLANNER_SYSTEM_INSTRUCTION,
-                    response_mime_type="application/json",
-                    response_schema=StepPlan,
-                    temperature=self._temperature,
-                ),
-            )
-        except Exception as exc:
-            raise PlanningError(f"Gemini form planning call failed: {exc}") from exc
+        response = self._generate_with_retry(image_part=image_part, prompt=prompt)
 
         raw_text = (response.text or "").strip()
         if not raw_text:
@@ -107,6 +123,54 @@ class FormPlanner:
             return StepPlan.model_validate_json(raw_text)
         except Exception as exc:
             raise PlanningError(f"Failed to parse StepPlan JSON from Gemini: {exc}") from exc
+
+    def _pace_before_request(self) -> None:
+        if self._last_request_at is None or self._min_request_interval_seconds <= 0:
+            return
+        remaining = self._min_request_interval_seconds - (self._clock_fn() - self._last_request_at)
+        if remaining > 0:
+            self._sleep_fn(remaining)
+
+    def _compute_retry_delay(self, exc: Exception, attempt: int) -> float:
+        server_delay = extract_retry_delay_seconds(exc)
+        if server_delay is not None:
+            return min(server_delay + RETRY_DELAY_BUFFER_SECONDS, self._max_retry_delay_seconds)
+        exponential = self._base_backoff_seconds * (2 ** (attempt - 1))
+        return min(exponential, self._max_retry_delay_seconds)
+
+    def _generate_with_retry(self, *, image_part: types.Part, prompt: str):
+        self._pace_before_request()
+        last_exc: Exception | None = None
+        for attempt in range(1, self._max_attempts + 1):
+            try:
+                response = self._client.models.generate_content(
+                    model=self._model,
+                    contents=[image_part, prompt],
+                    config=types.GenerateContentConfig(
+                        system_instruction=_PLANNER_SYSTEM_INSTRUCTION,
+                        response_mime_type="application/json",
+                        response_schema=StepPlan,
+                        temperature=self._temperature,
+                    ),
+                )
+                self._last_request_at = self._clock_fn()
+                return response
+            except Exception as exc:
+                self._last_request_at = self._clock_fn()
+                last_exc = exc
+                if attempt < self._max_attempts and is_transient_api_error(exc):
+                    delay = self._compute_retry_delay(exc, attempt)
+                    logger.warning(
+                        "Transient Gemini planner error (attempt %d/%d); retrying in %.1fs: %s",
+                        attempt,
+                        self._max_attempts,
+                        delay,
+                        exc,
+                    )
+                    self._sleep_fn(delay)
+                    continue
+                break
+        raise PlanningError(f"Gemini form planning call failed: {last_exc}") from last_exc
 
     @staticmethod
     def _build_prompt(

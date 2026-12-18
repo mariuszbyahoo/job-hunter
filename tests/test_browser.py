@@ -455,6 +455,81 @@ class TestFormPlanner(unittest.TestCase):
                 self.assertIn("Multi-step ATS form", prompt)
                 self.assertNotIn("AIzaSySecretKey12345678901234567890", prompt)
 
+    def test_plan_step_retries_transient_503_and_429_errors(self) -> None:
+        ctx, opp, evaluation, controls = self._sample_inputs()
+        valid_json = json.dumps(
+            {
+                "actions": [
+                    {
+                        "field_id": "f_0",
+                        "action": "fill",
+                        "value": "Alex Rivera",
+                        "reasoning": "Fill name",
+                    }
+                ],
+                "status_message": "Recovered after retry.",
+            }
+        )
+
+        class _TransientErr(RuntimeError):
+            def __init__(self, msg: str, code: int) -> None:
+                super().__init__(msg)
+                self.code = code
+
+        with self.subTest(case="happy_path_503_then_429_then_success"):
+            attempts = {"n": 0}
+            sleeps: list[float] = []
+
+            def _gen(**_kw):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise _TransientErr("503 UNAVAILABLE", 503)
+                if attempts["n"] == 2:
+                    raise _TransientErr("429 RESOURCE_EXHAUSTED retryDelay: '2s'", 429)
+                return SimpleNamespace(text=valid_json)
+
+            planner = FormPlanner(
+                SimpleNamespace(models=SimpleNamespace(generate_content=_gen)),  # type: ignore[arg-type]
+                max_attempts=3,
+                base_backoff_seconds=1.0,
+                min_request_interval_seconds=0.0,
+                sleep_fn=sleeps.append,
+            )
+            plan = planner.plan_step(
+                screenshot_bytes=b"png",
+                controls=controls,
+                candidate_context=ctx,
+                opportunity=opp,
+                evaluation=evaluation,
+            )
+            self.assertEqual(attempts["n"], 3)
+            self.assertEqual(plan.status_message, "Recovered after retry.")
+            self.assertEqual(len(sleeps), 2)
+            self.assertGreaterEqual(sleeps[1], 2.0)
+
+        with self.subTest(case="non_transient_fails_without_retry"):
+            attempts = {"n": 0}
+
+            def _gen_bad(**_kw):
+                attempts["n"] += 1
+                raise ValueError("Invalid argument")
+
+            planner = FormPlanner(
+                SimpleNamespace(models=SimpleNamespace(generate_content=_gen_bad)),  # type: ignore[arg-type]
+                max_attempts=3,
+                min_request_interval_seconds=0.0,
+                sleep_fn=lambda _s: None,
+            )
+            with self.assertRaises(PlanningError):
+                planner.plan_step(
+                    screenshot_bytes=b"png",
+                    controls=controls,
+                    candidate_context=ctx,
+                    opportunity=opp,
+                    evaluation=evaluation,
+                )
+            self.assertEqual(attempts["n"], 1)
+
 
 class TestFormExecutor(unittest.TestCase):
     def test_executes_fill_select_click_pick_option_and_upload_cv(self) -> None:

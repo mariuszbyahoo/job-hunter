@@ -831,6 +831,66 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
         ])
         self.assertEqual(requested_pages, [1, 2, 3])
 
+    def test_cee_pl_job_boards_queries_and_deduplication(self) -> None:
+        from src.discovery.query_builder import CEE_PL_JOB_BOARD_DOMAINS, build_cee_pl_board_queries
+
+        ctx = CandidateContext(
+            profile=CandidateProfile(
+                full_name="Alex",
+                email="alex@example.com",
+                location="Kraków, Poland",
+                work_modes=("Remote",),
+            ),
+            resume_text="Senior Python and .NET engineer.",
+        )
+
+        with self.subTest(case="happy_path_cee_pl_board_domains"):
+            expected_domains = {
+                "justjoin.it",
+                "nofluffjobs.com",
+                "theprotocol.it",
+                "pracuj.pl",
+                "devjob.ro",
+                "dev.bg",
+            }
+            self.assertEqual(set(CEE_PL_JOB_BOARD_DOMAINS), expected_domains)
+            queries = build_cee_pl_board_queries(ctx)
+            query_texts = [q.query for q in queries]
+            for domain in expected_domains:
+                self.assertTrue(any(f"site:{domain}" in q for q in query_texts), domain)
+            self.assertFalse(any("linkedin.com" in q for q in query_texts))
+
+        with self.subTest(case="web_search_provider_includes_cee_pl_and_dedupes"):
+            seen_queries: list[str] = []
+
+            def fake_backend(query: str, max_hits: int, timeout: float):
+                del max_hits, timeout
+                seen_queries.append(query)
+                if "site:justjoin.it" in query:
+                    return [
+                        RawSearchHit(
+                            title="Senior Python Dev",
+                            url="https://justjoin.it/job-offer/acme-python?utm_source=ddg",
+                            snippet="Remote B2B Python",
+                        ),
+                        RawSearchHit(
+                            title="Senior Python Dev",
+                            url="https://justjoin.it/job-offer/acme-python",
+                            snippet="Remote B2B Python",
+                        ),
+                    ]
+                return []
+
+            items = WebSearchProvider(
+                search_backend=fake_backend,
+                max_queries=12,
+                max_pages=1,
+                query_delay_seconds=0.0,
+            ).discover(ctx, limit=15)
+            self.assertTrue(any("site:justjoin.it" in q for q in seen_queries))
+            self.assertEqual(len(items), 1)
+            self.assertEqual(items[0].apply_url, "https://justjoin.it/job-offer/acme-python")
+
 
 if __name__ == "__main__":
     unittest.main()

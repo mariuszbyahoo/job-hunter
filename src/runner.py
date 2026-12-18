@@ -18,7 +18,11 @@ from playwright.sync_api import sync_playwright
 from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
-from src.browser.page_status import detect_expired_or_missing_listing, detect_us_only_restriction
+from src.browser.page_status import (
+    detect_expired_or_missing_listing,
+    detect_us_only_restriction,
+    expand_remote_location_restrictions,
+)
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
 from src.discovery.base import normalize_opportunity_url
 from src.discovery.deduplicator import NearDuplicateDetector
@@ -523,6 +527,7 @@ class ApplicationRunner:
                     dead_reason=dead_reason,
                 )
             else:
+                expand_remote_location_restrictions(page)
                 restriction_reason = detect_us_only_restriction(page)
                 if restriction_reason is not None:
                     is_location_restricted = True
@@ -644,6 +649,7 @@ class ApplicationRunner:
                             dead_reason=post_nav_dead,
                         )
                         break
+                    expand_remote_location_restrictions(page)
                     post_nav_restriction = detect_us_only_restriction(page)
                     if post_nav_restriction is not None:
                         is_location_restricted = True

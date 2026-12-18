@@ -17,7 +17,11 @@ from src.discovery.base import (
     DEFAULT_PER_PROVIDER_LIMIT,
     normalize_opportunity_url,
 )
-from src.discovery.query_builder import SearchQuery, build_search_queries
+from src.discovery.query_builder import (
+    SearchQuery,
+    build_cee_pl_board_queries,
+    build_search_queries,
+)
 from src.models import CandidateContext, Opportunity
 
 logger = logging.getLogger(__name__)
@@ -347,6 +351,13 @@ class WebSearchProvider:
             custom_queries=self._custom_queries,
             max_queries=self._max_queries,
         )
+        if not self._custom_queries and self._max_queries >= 6:
+            cee_queries = build_cee_pl_board_queries(candidate_context)
+            seen_q = {sq.query for sq in queries}
+            for cee_sq in cee_queries:
+                if cee_sq.query not in seen_q:
+                    seen_q.add(cee_sq.query)
+                    queries.append(cee_sq)
         return self.discover_with_queries(queries, limit=limit)
 
     def discover_with_queries(

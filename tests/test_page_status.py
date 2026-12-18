@@ -11,6 +11,7 @@ from unittest import mock
 from src.browser.page_status import (
     detect_expired_or_missing_listing,
     detect_us_only_restriction,
+    expand_remote_location_restrictions,
     normalize_page_text,
 )
 from src.config import AppConfig
@@ -690,6 +691,194 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
                     self.assertEqual(runner._open_handoff_tabs, 0)
                     for tracked_page in pages:
                         self.assertTrue(tracked_page.closed)
+
+    def test_expand_remote_location_restrictions_and_arc_dev_runner_reject(self) -> None:
+        with self.subTest(case="happy_path_clicks_collapsed_toggle"):
+            clicks = {"n": 0}
+            waits: list[int] = []
+
+            class _Toggle:
+                def count(self) -> int:
+                    return 1
+
+                @property
+                def first(self):
+                    return self
+
+                def is_visible(self) -> bool:
+                    return True
+
+                def get_attribute(self, name: str):
+                    return "false" if name == "aria-expanded" else None
+
+                def click(self) -> None:
+                    clicks["n"] += 1
+
+            fake_page = SimpleNamespace(
+                url="https://arc.dev/remote-jobs/j/test-job",
+                locator=lambda s: (
+                    SimpleNamespace(inner_text=lambda: "Remote restrictions apply")
+                    if s == "body"
+                    else _Toggle()
+                ),
+                get_by_role=lambda *_a, **_kw: _Toggle(),
+                get_by_text=lambda *_a, **_kw: _Toggle(),
+                wait_for_timeout=lambda ms: waits.append(ms),
+            )
+            self.assertTrue(expand_remote_location_restrictions(fake_page))
+            self.assertEqual(clicks["n"], 1)
+            self.assertEqual(len(waits), 1)
+
+        with self.subTest(case="boundary_already_expanded_not_clicked"):
+            clicks = {"n": 0}
+
+            class _ExpandedToggle:
+                def count(self) -> int:
+                    return 1
+
+                @property
+                def first(self):
+                    return self
+
+                def is_visible(self) -> bool:
+                    return True
+
+                def get_attribute(self, name: str):
+                    return "true" if name == "aria-expanded" else None
+
+                def click(self) -> None:
+                    clicks["n"] += 1
+
+            fake_page = SimpleNamespace(
+                url="https://arc.dev/remote-jobs/j/test-job",
+                locator=lambda s: (
+                    SimpleNamespace(inner_text=lambda: "Remote restrictions apply")
+                    if s == "body"
+                    else _ExpandedToggle()
+                ),
+                get_by_role=lambda *_a, **_kw: _ExpandedToggle(),
+                get_by_text=lambda *_a, **_kw: _ExpandedToggle(),
+                wait_for_timeout=lambda _ms: None,
+            )
+            self.assertFalse(expand_remote_location_restrictions(fake_page))
+            self.assertEqual(clicks["n"], 0)
+
+        with self.subTest(case="invalid_none_page_returns_false"):
+            self.assertFalse(expand_remote_location_restrictions(None))
+
+        with self.subTest(case="runner_expands_arc_dev_and_rejects_us_only"):
+            opp = Opportunity(
+                id="opp_arc_us",
+                title="Senior .NET Engineer",
+                organization="ArcCo",
+                apply_url="https://arc.dev/remote-jobs/j/test-arc-us",
+                opportunity_description="Remote",
+                source_name="web_search",
+            )
+            passing_eval = OpportunityEvaluation(
+                opportunity_type="software_engineer",
+                fit_score=85,
+                should_apply=True,
+                summary="Good fit.",
+            )
+
+            class _ArcPage:
+                def __init__(self) -> None:
+                    self.url = opp.apply_url
+                    self.expanded = False
+                    self.closed = False
+
+                def goto(self, _u: str, **_kw):
+                    return SimpleNamespace(status=200)
+
+                def wait_for_timeout(self, _ms: int) -> None:
+                    pass
+
+                def title(self) -> str:
+                    return "Arc Job"
+
+                def content(self) -> str:
+                    return f"<html><body>{self._body_text()}</body></html>"
+
+                def _body_text(self) -> str:
+                    if self.expanded:
+                        return "Remote restrictions apply. Must be located in the United States."
+                    return "Remote restrictions apply. See all remote locations"
+
+                def locator(self, s: str):
+                    if s == "body":
+                        return SimpleNamespace(inner_text=self._body_text)
+                    page_ref = self
+
+                    class _Btn:
+                        def count(self) -> int:
+                            return 1
+
+                        @property
+                        def first(self):
+                            return self
+
+                        def is_visible(self) -> bool:
+                            return True
+
+                        def get_attribute(self, name: str):
+                            return ("true" if page_ref.expanded else "false") if name == "aria-expanded" else None
+
+                        def click(self) -> None:
+                            page_ref.expanded = True
+
+                    return _Btn()
+
+                def get_by_role(self, *_a, **_kw):
+                    return self.locator("button")
+
+                def get_by_text(self, *_a, **_kw):
+                    return self.locator("button")
+
+                def is_closed(self) -> bool:
+                    return self.closed
+
+                def close(self) -> None:
+                    self.closed = True
+
+            arc_page = _ArcPage()
+            fake_ctx = SimpleNamespace(pages=[arc_page], new_page=lambda: arc_page, close=lambda: None)
+
+            class _PWCM:
+                def __enter__(self):
+                    return SimpleNamespace(
+                        chromium=SimpleNamespace(launch_persistent_context=lambda **_kw: fake_ctx)
+                    )
+
+                def __exit__(self, *_a):
+                    return False
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp_path = Path(tmp_dir)
+                store = SeenOpportunityStore(tmp_path / "seen.db")
+                runner = ApplicationRunner(
+                    config=AppConfig(
+                        gemini_api_key="test-key",
+                        chrome_profile_dir=tmp_path / "chrome",
+                        chrome_cdp_url="",
+                        evaluate_only=False,
+                    ),
+                    evaluator=SimpleNamespace(evaluate=lambda **_kw: passing_eval),  # type: ignore[arg-type]
+                    planner=SimpleNamespace(plan_step=lambda **_kw: AssertionError("Planner must not run")),  # type: ignore[arg-type]
+                    inspector=None,  # type: ignore[arg-type]
+                    executor=None,  # type: ignore[arg-type]
+                    notifier=SimpleNamespace(notify=lambda _t, _m: True),  # type: ignore[arg-type]
+                    seen_store=store,
+                    input_fn=lambda _p: "",
+                )
+                with mock.patch("src.runner.sync_playwright", return_value=_PWCM()):
+                    summary = runner.run_single(
+                        opportunity=opp,
+                        candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                    )
+                self.assertEqual(store.get_decision(opp), "reject")
+                self.assertTrue(arc_page.closed)
+                self.assertFalse(summary.needs_verification)
 
 
 if __name__ == "__main__":

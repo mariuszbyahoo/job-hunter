@@ -46,6 +46,15 @@ _TRAILING_NOISE_RE = re.compile(r"\b(web\s+api|framework|ecosystem)\b", flags=re
 _MAX_SKILL_WORDS = 3
 _MAX_QUERY_WORDS = 10
 
+CEE_PL_JOB_BOARD_DOMAINS: tuple[str, ...] = (
+    "justjoin.it",
+    "nofluffjobs.com",
+    "theprotocol.it",
+    "pracuj.pl",
+    "devjob.ro",
+    "dev.bg",
+)
+
 _IT_ADJACENT_QUERY_TEMPLATES: tuple[tuple[tuple[str, ...], str, OpportunityTypeHint], ...] = (
     (("solutions engineer",), "Solutions Engineer {remote} SaaS API", "software_engineer"),
     (("solutions architect",), "Solutions Architect {remote} cloud SaaS", "software_engineer"),
@@ -200,6 +209,24 @@ def build_search_queries(
         )
 
     return queries[:max_queries]
+
+
+def build_cee_pl_board_queries(
+    candidate_context: CandidateContext,
+    *,
+    domains: tuple[str, ...] = CEE_PL_JOB_BOARD_DOMAINS,
+) -> list[SearchQuery]:
+    """Build polite ``site:`` queries for PL/CEE tech job boards (never LinkedIn)."""
+    skills = extract_candidate_skills(candidate_context)
+    primary_skill = skills[0] if skills else "Python"
+    remote_pref = _infer_work_mode_term(candidate_context)
+    return [
+        SearchQuery(
+            query=f"site:{domain} {primary_skill} {remote_pref}".strip(),
+            opportunity_type_hint="software_engineer",
+        )
+        for domain in domains
+    ]
 
 
 def _allows_it_adjacent_roles(candidate_context: CandidateContext) -> bool:

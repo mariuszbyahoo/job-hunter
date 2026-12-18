@@ -165,3 +165,51 @@ def detect_us_only_restriction(page: object) -> str | None:
         if match is not None:
             return f"US-only/work-authorization restriction matched ({match.group(0)!r})"
     return None
+
+
+_SEE_ALL_REMOTE_RE = re.compile(r"see all remote locations", re.IGNORECASE)
+
+
+def expand_remote_location_restrictions(page: object) -> bool:
+    """Click collapsed 'See all remote locations' toggle on arc.dev or restricted pages."""
+    if page is None:
+        return False
+    page_url = str(getattr(page, "url", "") or "").lower()
+    norm_body = normalize_page_text(extract_visible_body_text(page))
+    if (
+        "arc.dev" not in page_url
+        and "remote restrictions apply" not in norm_body
+        and "see all remote locations" not in norm_body
+    ):
+        return False
+
+    candidates = []
+    for method_name, kwargs in (
+        ("get_by_role", {"name": _SEE_ALL_REMOTE_RE}),
+        ("get_by_text", {"name": _SEE_ALL_REMOTE_RE}),
+    ):
+        fn = getattr(page, method_name, None)
+        if callable(fn):
+            try:
+                loc = fn("button", **kwargs) if method_name == "get_by_role" else fn(_SEE_ALL_REMOTE_RE)
+                candidates.append(loc)
+            except Exception:
+                continue
+
+    for loc in candidates:
+        try:
+            if loc.count() == 0:
+                continue
+            first = loc.first
+            if not first.is_visible():
+                continue
+            if first.get_attribute("aria-expanded") == "true":
+                return False
+            first.click()
+            wait_fn = getattr(page, "wait_for_timeout", None)
+            if callable(wait_fn):
+                wait_fn(400)
+            return True
+        except Exception:
+            continue
+    return False

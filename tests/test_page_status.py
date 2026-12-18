@@ -161,6 +161,52 @@ class TestDeadOrExpiredListingDetector(unittest.TestCase):
         )
 
 
+    def test_detects_removed_job_banner_without_false_positives(self) -> None:
+        normal_title = "Senior .NET Engineer — Built In"
+        normal_body = "Build distributed systems with C# and React. Apply now."
+        with self.subTest(case="happy_builtin_banner"):
+            page = _make_page(
+                title=normal_title,
+                body_text=(
+                    "Sorry, this job was removed at 10:40 a.m. (UTC) on Friday, Jul 17, 2026\n"
+                    + normal_body
+                ),
+            )
+            reason = detect_expired_or_missing_listing(page, response=SimpleNamespace(status=200))
+            self.assertIsNotNone(reason)
+            assert reason is not None
+            self.assertIn("this job was removed", reason)
+
+        with self.subTest(case="boundary_casing_typography_and_polish"):
+            for title, body in (
+                ("Platform Engineer", "THIS JOB HAS BEEN REMOVED. We’re sorry — it’s gone."),
+                ("Oferta pracy", "Oferta została usunięta przez pracodawcę."),
+                ("Ogłoszenie", "Ogłoszenie zostało usunięte."),
+                ("Role", "This posting has been removed by the employer."),
+            ):
+                with self.subTest(body=body):
+                    self.assertIsNotNone(
+                        detect_expired_or_missing_listing(_make_page(title=title, body_text=body))
+                    )
+
+        with self.subTest(case="invalid_empty_page"):
+            self.assertIsNone(detect_expired_or_missing_listing(_make_page(title="", body_text="")))
+
+        with self.subTest(case="guardrail_engineering_text_false_positives"):
+            for body in (
+                "Ensure no job was removed from the queue without acknowledgement.",
+                "We removed legacy services and migrated to .NET 10.",
+                "Background jobs are removed after 30 days of retention.",
+            ):
+                with self.subTest(body=body):
+                    self.assertIsNone(
+                        detect_expired_or_missing_listing(
+                            _make_page(title=normal_title, body_text=body),
+                            response=SimpleNamespace(status=200),
+                        )
+                    )
+
+
 class TestRunnerNeedsVerificationFlow(unittest.TestCase):
     def test_runner_marks_404_listing_needs_verification_skips_planner_and_continues_batch(
         self,
@@ -879,6 +925,230 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
                 self.assertEqual(store.get_decision(opp), "reject")
                 self.assertTrue(arc_page.closed)
                 self.assertFalse(summary.needs_verification)
+
+
+
+_REMOVED_BANNER = "Sorry, this job was removed at 10:40 a.m. (UTC) on Friday, Jul 17, 2026"
+
+
+class TestRunnerPerStepDeadListingRecheck(unittest.TestCase):
+    def _run(
+        self,
+        *,
+        banner_mode: str,
+        cdp: bool = False,
+        detector_side_effect: object | None = None,
+    ) -> dict[str, object]:
+        opp = Opportunity(
+            id=f"opp_{banner_mode}",
+            title="Senior .NET Engineer",
+            organization="BuiltInCo",
+            apply_url="https://builtin.example.com/job/senior-net-engineer/123",
+            opportunity_description="C# / React role.",
+            source_name="web_search",
+        )
+        state = {"planned": 0}
+
+        def _banner_visible() -> bool:
+            if banner_mode == "at_load":
+                return True
+            if banner_mode == "from_step2":
+                return state["planned"] >= 1
+            return False
+
+        class _Page:
+            def __init__(self) -> None:
+                self.url = ""
+                self.closed = False
+
+            def goto(self, url: str, wait_until: str = "domcontentloaded"):
+                del wait_until
+                self.url = url
+                return SimpleNamespace(status=200)
+
+            def wait_for_timeout(self, _ms: int) -> None:
+                pass
+
+            def title(self) -> str:
+                return "Senior .NET Engineer — BuiltInCo"
+
+            def _text(self) -> str:
+                base = "Senior .NET Engineer. Apply with your resume."
+                return f"{_REMOVED_BANNER}\n{base}" if _banner_visible() else base
+
+            def content(self) -> str:
+                return f"<html><body><p>{self._text()}</p><form><input name='name'/></form></body></html>"
+
+            def locator(self, selector: str):
+                del selector
+                return SimpleNamespace(inner_text=self._text)
+
+            def screenshot(self, full_page: bool = False, type: str = "png") -> bytes:
+                del full_page, type
+                return b"png"
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _Ctx:
+            def __init__(self) -> None:
+                self.pages = [_Page()]
+                self.closed = False
+
+            def new_page(self):
+                page = _Page()
+                self.pages.append(page)
+                return page
+
+            def close(self) -> None:
+                self.closed = True
+
+        ctx = _Ctx()
+        cdp_browser = SimpleNamespace(contexts=[ctx])
+
+        class _PWCM:
+            def __enter__(self):
+                chromium = SimpleNamespace(launch_persistent_context=lambda **_kw: ctx)
+                if cdp:
+                    chromium.connect_over_cdp = lambda _url: cdp_browser
+                return SimpleNamespace(chromium=chromium)
+
+            def __exit__(self, *_a):
+                return False
+
+        planner_calls: list[str] = []
+        notifications: list[tuple[str, str]] = []
+
+        def _plan_step(**kw):
+            planner_calls.append(kw["opportunity"].id)
+            state["planned"] += 1
+            return StepPlan(
+                actions=[
+                    FormAction(
+                        field_id="f_0",
+                        action="fill",
+                        value=f"Alex {state['planned']}",
+                        reasoning="Fill name",
+                    )
+                ],
+                status_message="Filling",
+            )
+
+        control = ControlMetadata(
+            field_id="f_0",
+            frame_idx=0,
+            frame_url=opp.apply_url,
+            tag="input",
+            role="",
+            control_type="text",
+            name="name",
+            element_id="name",
+            label="Name",
+            placeholder="",
+            required=True,
+            current_value="",
+        )
+        evaluation = OpportunityEvaluation(
+            fit_score=88,
+            opportunity_type="software_engineer",
+            should_apply=True,
+            summary="Good fit.",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            store = SeenOpportunityStore(tmp_path / "seen.db")
+            runner = ApplicationRunner(
+                config=AppConfig(
+                    gemini_api_key="test-key",
+                    chrome_profile_dir=tmp_path / "chrome",
+                    evaluate_only=False,
+                    target_matches=5,
+                    max_evaluations=10,
+                    max_steps=4,
+                    chrome_cdp_url="http://127.0.0.1:1" if cdp else "",
+                    auto_launch_cdp_chrome=False,
+                ),
+                evaluator=SimpleNamespace(evaluate=lambda *_a, **_kw: evaluation),  # type: ignore[arg-type]
+                planner=SimpleNamespace(plan_step=_plan_step),  # type: ignore[arg-type]
+                inspector=SimpleNamespace(collect_controls=lambda p: ([control], {0: p})),  # type: ignore[arg-type]
+                executor=SimpleNamespace(
+                    execute=lambda **_kw: SimpleNamespace(
+                        should_stop=banner_mode == "never",
+                        reason="Ready for review",
+                        executed_actions=("fill f_0",),
+                        guardrail_triggered=False,
+                        filled_fields_delta=1,
+                    )
+                ),  # type: ignore[arg-type]
+                notifier=SimpleNamespace(
+                    notify=lambda title, message: notifications.append((title, message)) or True
+                ),
+                seen_store=store,
+                input_fn=lambda _prompt: "",
+            )
+            patches = [
+                mock.patch("src.runner.sync_playwright", return_value=_PWCM()),
+                mock.patch("src.runner._is_cdp_endpoint_reachable", return_value=True),
+            ]
+            if detector_side_effect is not None:
+                patches.append(
+                    mock.patch("src.runner.detect_expired_or_missing_listing", side_effect=detector_side_effect)
+                )
+            for patcher in patches:
+                patcher.start()
+            try:
+                summaries = runner.run_all(
+                    [opp],
+                    candidate_context=CandidateContext(profile=None, resume_text="C#"),
+                )
+            finally:
+                for patcher in reversed(patches):
+                    patcher.stop()
+            return {
+                "summary": summaries[0],
+                "decision": store.get_decision(opp),
+                "planner_calls": planner_calls,
+                "notifications": notifications,
+                "page": ctx.pages[0],
+                "ctx": ctx,
+            }
+
+    def test_per_step_recheck_contract(self) -> None:
+        with self.subTest(case="happy_banner_appears_from_step2"):
+            res = self._run(banner_mode="from_step2")
+            self.assertEqual(len(res["planner_calls"]), 1)  # type: ignore[arg-type]
+            self.assertEqual(res["decision"], "needs_verification")
+            self.assertTrue(res["summary"].needs_verification)  # type: ignore[union-attr]
+            self.assertTrue(res["page"].closed)  # type: ignore[union-attr]
+            self.assertEqual(res["notifications"], [])
+
+        with self.subTest(case="boundary_banner_at_load_unchanged"):
+            res = self._run(banner_mode="at_load")
+            self.assertEqual(res["planner_calls"], [])
+            self.assertEqual(res["decision"], "needs_verification")
+            self.assertTrue(res["page"].closed)  # type: ignore[union-attr]
+
+        with self.subTest(case="invalid_detector_raises_mid_run_is_ignored"):
+            calls = {"n": 0}
+
+            def _first_ok_then_raise(*_a, **_kw):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    return None
+                raise RuntimeError("page crashed while reading body")
+
+            res = self._run(banner_mode="never", detector_side_effect=_first_ok_then_raise)
+            self.assertGreaterEqual(calls["n"], 2)
+            self.assertEqual(len(res["planner_calls"]), 1)  # type: ignore[arg-type]
+            self.assertFalse(res["summary"].needs_verification)  # type: ignore[union-attr]
+            self.assertEqual(len(res["notifications"]), 1)  # type: ignore[arg-type]
+
+        with self.subTest(case="guardrail_cdp_context_never_closed"):
+            res = self._run(banner_mode="from_step2", cdp=True)
+            self.assertEqual(res["decision"], "needs_verification")
+            self.assertTrue(res["page"].closed)  # type: ignore[union-attr]
+            self.assertFalse(res["ctx"].closed)  # type: ignore[union-attr]
 
 
 if __name__ == "__main__":

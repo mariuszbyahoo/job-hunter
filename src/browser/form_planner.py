@@ -292,5 +292,5 @@ def _load_domain_playbook_section(apply_url: str, *, playbook_path: Path) -> str
     ]
     if clean_notes:
         lines.append("notes:")
-        lines.extend(f"- {note}" for note in clean_notes[:8])
+        lines.extend(f"- {note}" for note in clean_notes[-8:])
     return "\n".join(lines)

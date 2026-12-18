@@ -13,7 +13,12 @@ from unittest.mock import patch
 
 from src.browser.dom_inspector import DomInspector, _INSPECT_FRAME_JS
 from src.browser.form_executor import FormExecutor
-from src.browser.form_planner import FormPlanner, PlanningError, _PLANNER_SYSTEM_INSTRUCTION
+from src.browser.form_planner import (
+    FormPlanner,
+    PlanningError,
+    _PLANNER_SYSTEM_INSTRUCTION,
+    _load_domain_playbook_section,
+)
 from src.config import AppConfig
 from src.models import (
     CandidateContext,
@@ -454,6 +459,47 @@ class TestFormPlanner(unittest.TestCase):
                 self.assertIn("requires_login: true", prompt)
                 self.assertIn("Multi-step ATS form", prompt)
                 self.assertNotIn("AIzaSySecretKey12345678901234567890", prompt)
+
+    def test_domain_playbook_section_keeps_newest_notes(self) -> None:
+        apply_url = "https://insitu.wd1.myworkdayjobs.com/en-US/Careers/job/1"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            playbook_path = Path(tmp_dir) / "domain_playbooks.json"
+
+            def _write(notes: list[str]) -> None:
+                playbook_path.write_text(
+                    json.dumps({"insitu.wd1.myworkdayjobs.com": {"requires_login": True, "notes": notes}}),
+                    encoding="utf-8",
+                )
+
+            with self.subTest(case="happy_last_8_of_10_in_order"):
+                _write([f"note-{i:02d}" for i in range(1, 11)])
+                section = _load_domain_playbook_section(apply_url, playbook_path=playbook_path)
+                assert section is not None
+                self.assertNotIn("note-01", section)
+                self.assertNotIn("note-02", section)
+                positions = [section.index(f"note-{i:02d}") for i in range(3, 11)]
+                self.assertEqual(positions, sorted(positions))
+
+            with self.subTest(case="boundary_exactly_8"):
+                _write([f"note-{i:02d}" for i in range(1, 9)])
+                section = _load_domain_playbook_section(apply_url, playbook_path=playbook_path)
+                assert section is not None
+                for i in range(1, 9):
+                    self.assertIn(f"note-{i:02d}", section)
+
+            with self.subTest(case="invalid_missing_or_malformed"):
+                self.assertIsNone(
+                    _load_domain_playbook_section(apply_url, playbook_path=Path(tmp_dir) / "missing.json")
+                )
+                playbook_path.write_text("{broken", encoding="utf-8")
+                self.assertIsNone(_load_domain_playbook_section(apply_url, playbook_path=playbook_path))
+
+            with self.subTest(case="guardrail_newest_note_secret_redacted"):
+                _write([f"note-{i:02d}" for i in range(1, 10)] + ["Token AIzaSySecretKey12345678901234567890"])
+                section = _load_domain_playbook_section(apply_url, playbook_path=playbook_path)
+                assert section is not None
+                self.assertIn("Token", section)
+                self.assertNotIn("AIzaSySecretKey12345678901234567890", section)
 
     def test_plan_step_retries_transient_503_and_429_errors(self) -> None:
         ctx, opp, evaluation, controls = self._sample_inputs()

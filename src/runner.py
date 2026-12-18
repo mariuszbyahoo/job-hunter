@@ -555,6 +555,17 @@ class ApplicationRunner:
                     print(f"\n--- Step {step_num}: {stop_reason} ---")
                     break
 
+                step_dead_reason = _safe_detect_dead_listing(page)
+                if step_dead_reason is not None:
+                    is_dead_listing = True
+                    stop_reason = self._record_dead_listing(
+                        opportunity=opportunity,
+                        evaluation=evaluation,
+                        page_url=getattr(page, "url", "") or opportunity.apply_url,
+                        dead_reason=step_dead_reason,
+                    )
+                    break
+
                 controls, frame_map = self._inspector.collect_controls(page)
                 if not controls:
                     stop_reason = (
@@ -924,6 +935,15 @@ def _is_page_closed(page: Any) -> bool:
         except Exception:
             return True
     return bool(getattr(page, "closed", False))
+
+
+def _safe_detect_dead_listing(page: Any) -> str | None:
+    """Per-step expired/removed-listing recheck; detector errors count as no detection."""
+    try:
+        return detect_expired_or_missing_listing(page)
+    except Exception as exc:
+        logger.debug("Ignoring error during per-step dead-listing recheck: %s", exc)
+        return None
 
 
 def _safe_close_page(page: Any) -> None:

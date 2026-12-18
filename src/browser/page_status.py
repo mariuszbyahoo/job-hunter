@@ -24,6 +24,16 @@ _EXPIRED_ENGLISH_PHRASES: tuple[str, ...] = (
     "role has been closed",
     "job is no longer active",
     "position is closed",
+    # Leading "this" is deliberate: bare "job was removed" matches engineering text
+    # such as "no job was removed from the queue".
+    "this job was removed",
+    "this job has been removed",
+    "this position was removed",
+    "this position has been removed",
+    "this listing was removed",
+    "this listing has been removed",
+    "this posting was removed",
+    "this posting has been removed",
 )
 
 # Normalized ASCII forms (Polish diacritics and 'ł' are folded by normalize_page_text).
@@ -36,6 +46,8 @@ _EXPIRED_POLISH_PHRASES: tuple[str, ...] = (
     "rekrutacja zakonczona",
     "nie jest juz dostepne",
     "nie jest juz dostepna",
+    "oferta zostala usunieta",
+    "ogloszenie zostalo usuniete",
 )
 
 _ALL_EXPIRED_PHRASES: tuple[str, ...] = (

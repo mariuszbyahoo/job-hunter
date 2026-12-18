@@ -36,6 +36,10 @@ class OpportunityEvaluation(BaseModel):
         default_factory=list,
         description="Truthful, opportunity-specific talking points or proposal bullets grounded strictly in the CV and candidate profile.",
     )
+    is_listing_page: bool = Field(
+        default=False,
+        description="True when the content lists multiple distinct job postings (a search-results or category page) instead of one specific opportunity.",
+    )
 
 
 class FormAction(BaseModel):

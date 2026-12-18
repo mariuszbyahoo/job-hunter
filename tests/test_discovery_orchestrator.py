@@ -22,6 +22,7 @@ from src.discovery.search_provider import (
     DEFAULT_SEARCH_QUERY_DELAY_SECONDS,
     RawSearchHit,
     WebSearchProvider,
+    is_job_board_listing_url,
     is_noisy_search_url,
     resolve_allowed_ddgs_engines,
     search_with_ddgs,
@@ -199,6 +200,53 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
         for url in valid_urls:
             with self.subTest(valid_url=url):
                 self.assertFalse(is_noisy_search_url(url))
+
+    def test_job_board_listing_urls_are_detected_and_filtered_as_noisy(self) -> None:
+        # (case, url, is_listing, is_noisy)
+        cases = [
+            # Happy path: list pages observed in discovery.
+            ("totaljobs results", "https://totaljobs.com/jobs/net-developer-remote?q=.Net+Developer+Remote", True, True),
+            ("totaljobs contract results", "https://totaljobs.com/jobs/contract/c%23-remote", True, True),
+            ("builtin category", "https://builtin.com/jobs/remote/dev-engineering/c-sharp", True, True),
+            # Boundary: single-job pages on the same hosts are kept.
+            (
+                "totaljobs job",
+                "https://www.totaljobs.com/job/senior-software-engineer-c-net/pave-talent-partners-limited-job107971889",
+                False,
+                False,
+            ),
+            (
+                "totaljobs job 2",
+                "https://www.totaljobs.com/job/c-net-senior-software-engineer-aws/secure-recruitment-ltd-job107459029",
+                False,
+                False,
+            ),
+            ("builtin job", "https://builtin.com/job/senior-net-developer-remote-contract/10166316", False, False),
+            ("builtin job 2", "https://builtin.com/job/senior-net-engineer-full-stack/12874730", False, False),
+            # Boundary: list-page URL variants.
+            ("tracking params", "https://builtin.com/jobs/remote/dev-engineering/c-sharp?utm_source=x", True, True),
+            ("trailing slash", "https://totaljobs.com/jobs/net-developer-remote/", True, True),
+            ("uppercase host", "https://TOTALJOBS.COM/jobs/net-developer-remote", True, True),
+            ("www prefix", "https://www.builtin.com/jobs/remote/dev-engineering/c-sharp", True, True),
+            # Invalid input: never a listing; is_noisy keeps dropping URLs without a host.
+            ("empty", "", False, True),
+            ("not a url", "not a url", False, True),
+            ("mailto", "mailto:x@y.z", False, True),
+            # Guardrail: look-alike hosts and paths must not match.
+            ("suffix look-alike", "https://totaljobs.com.evil.example/jobs/net-developer-remote", False, False),
+            ("prefix look-alike", "https://nottotaljobs.com/jobs/net-developer-remote", False, False),
+            ("userinfo look-alike", "https://totaljobs.com@evil.example/jobs/net-developer-remote", False, False),
+            ("path segment look-alike", "https://builtin.com/jobs-report", False, False),
+            ("unlisted host", "https://boards.greenhouse.io/northstar/jobs/4123456", False, False),
+        ]
+        for case, url, is_listing, is_noisy in cases:
+            with self.subTest(helper="is_job_board_listing_url", case=case):
+                self.assertIs(is_job_board_listing_url(url), is_listing)
+            with self.subTest(helper="is_noisy_search_url", case=case):
+                self.assertIs(is_noisy_search_url(url), is_noisy)
+
+        with self.subTest(helper="is_job_board_listing_url", case="malformed IPv6 host"):
+            self.assertFalse(is_job_board_listing_url("https://[bad/jobs/x"))
 
     def test_web_search_provider_filters_out_ad_and_aggregator_links(self) -> None:
         ctx = _sample_context()

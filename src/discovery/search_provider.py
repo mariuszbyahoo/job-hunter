@@ -6,6 +6,7 @@ import hashlib
 import inspect
 import json
 import logging
+import re
 import time
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
@@ -43,6 +44,11 @@ _AD_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
     "/aclk",
     "/y.js",
 )
+# Search-result/category paths per job board; single postings use "/job/..." on these hosts.
+_LISTING_PAGE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("totaljobs.com", re.compile(r"/jobs(?:/|$)")),
+    ("builtin.com", re.compile(r"/jobs(?:/|$)")),
+)
 
 
 @dataclass(frozen=True)
@@ -55,6 +61,20 @@ class RawSearchHit:
 
 
 SearchBackend = Callable[[str, int, float], list[RawSearchHit]]
+
+
+def is_job_board_listing_url(url: str) -> bool:
+    """Return True when ``url`` is a known job board's multi-job results or category page."""
+    try:
+        parts = urlsplit(url.strip())
+        host = (parts.hostname or "").removeprefix("www.")
+    except ValueError:
+        return False
+    path = parts.path.lower()
+    return any(
+        (host == suffix or host.endswith(f".{suffix}")) and pattern.match(path) is not None
+        for suffix, pattern in _LISTING_PAGE_RULES
+    )
 
 
 def is_noisy_search_url(url: str) -> bool:
@@ -122,7 +142,7 @@ def is_noisy_search_url(url: str) -> bool:
     if host.endswith("ziprecruiter.com") and path.startswith("/jobs/"):
         return True
 
-    return False
+    return is_job_board_listing_url(cleaned)
 
 
 def search_with_tavily(

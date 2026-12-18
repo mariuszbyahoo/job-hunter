@@ -26,6 +26,7 @@ DEFAULT_EVALUATION_MAX_ATTEMPTS = 3
 DEFAULT_RETRY_BACKOFF_SECONDS = 1.5
 DEFAULT_MAX_RETRY_DELAY_SECONDS = 65.0
 RETRY_DELAY_BUFFER_SECONDS = 1.5
+LISTING_PAGE_MAX_SCORE = 20
 
 _TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _TRANSIENT_ERROR_MARKERS: tuple[str, ...] = (
@@ -63,6 +64,12 @@ Core rules:
 7. Set should_apply=true ONLY when the fit is genuinely strong based on the full description AND fit_score >= the provided minimum score threshold.
 8. Provide concise, truthful tailored_pitch_points grounded strictly in the candidate's resume and profile that directly address the opportunity's real needs.
 """
+
+_LISTING_PAGE_RULE = (
+    "LISTING PAGE POLICY (HARD REQUIREMENT):\n"
+    "- If the page content contains multiple distinct job postings (a search-results or category list), "
+    f"set is_listing_page=true, should_apply=false, and fit_score <= {LISTING_PAGE_MAX_SCORE}."
+)
 
 
 class EvaluationError(RuntimeError):
@@ -156,6 +163,16 @@ class OpportunityEvaluator:
                 f"Failed to parse Gemini evaluation JSON for '{opportunity.id}': {exc}"
             ) from exc
 
+        # A multi-job page is never a single opportunity, whatever the model scored it.
+        if evaluation.is_listing_page:
+            return evaluation.model_copy(
+                update={
+                    "should_apply": False,
+                    "fit_score": min(evaluation.fit_score, LISTING_PAGE_MAX_SCORE),
+                    "summary": f"listing page: {evaluation.summary}",
+                }
+            )
+
         # Enforce threshold deterministically in code even if the model sets should_apply=True below min_score.
         if evaluation.fit_score < min_score and evaluation.should_apply:
             return evaluation.model_copy(update={"should_apply": False})
@@ -246,6 +263,8 @@ class OpportunityEvaluator:
             f"and keep fit_score < {min_score}.\n"
             "- If the listing does NOT state compensation, do NOT penalize it for missing salary."
         )
+
+        sections.append(_LISTING_PAGE_RULE)
 
         if profile is not None and profile.allow_non_coding_it_roles:
             rubric_lines = [

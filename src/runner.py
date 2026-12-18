@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import sync_playwright
 
 from src.browser.dom_inspector import DomInspector
@@ -23,17 +24,18 @@ from src.browser.page_status import (
     detect_login_wall,
     detect_us_only_restriction,
     expand_remote_location_restrictions,
+    is_signup_url,
 )
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
 from src.discovery.base import is_blocked_domain, normalize_opportunity_url
 from src.discovery.deduplicator import NearDuplicateDetector
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import EvaluationError, OpportunityEvaluator, passes_application_gate
-from src.models import CandidateContext, Opportunity
+from src.models import CandidateContext, Opportunity, StepExecutionResult
 from src.notifier import Notifier
 from src.prefilter import OpportunityPreFilter
 from src.schemas import FormAction, OpportunityEvaluation
-from src.vault import CredentialVault
+from src.vault import CredentialVault, normalize_domain
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +54,10 @@ _CLOUDFLARE_CONTENT_MARKERS: tuple[str, ...] = (
     "cf-browser-verification",
     "challenges.cloudflare.com",
 )
+
+
+class NavigationError(RuntimeError):
+    """Raised when a Playwright error ends one opportunity's browser session."""
 
 
 @dataclass(frozen=True)
@@ -81,6 +87,16 @@ class RunStats:
     rounds_run: int = 1
     needs_verification: int = 0
     blocked: int = 0
+    nav_errors: int = 0
+
+
+@dataclass
+class _LoginAttempt:
+    """Progress of the single allowed vault login on one domain."""
+
+    step: int
+    password_filled: bool = False
+    submitted: bool = False
 
 
 class ApplicationRunner:
@@ -117,6 +133,8 @@ class ApplicationRunner:
         self._is_cdp_attached: bool = False
         # id -> page; holding the reference keeps a closed tab's id from being recycled.
         self._runner_pages: dict[int, Any] = {}
+        # Domains where vault credentials were already filled during this run.
+        self._login_attempted_domains: set[str] = set()
 
     @property
     def last_run_stats(self) -> RunStats | None:
@@ -143,6 +161,7 @@ class ApplicationRunner:
         prefiltered = 0
         duplicates = 0
         blocked = 0
+        nav_errors = 0
         attempts = 0
         unprocessed = 0
         rounds_run = 1
@@ -295,6 +314,9 @@ class ApplicationRunner:
                             qualified += 1
                         else:
                             rejected += 1
+                    except NavigationError:
+                        # Already logged; left unseen so the listing can be retried later.
+                        nav_errors += 1
                     except EvaluationError as exc:
                         # Do not mark failed evaluations as seen so transient errors can be retried later.
                         failed += 1
@@ -352,6 +374,7 @@ class ApplicationRunner:
                 rounds_run=rounds_run,
                 needs_verification=needs_verification,
                 blocked=blocked,
+                nav_errors=nav_errors,
             )
             self._last_run_stats = stats
             _print_run_summary(stats)
@@ -384,8 +407,9 @@ class ApplicationRunner:
             evaluation.opportunity_type,
             evaluation.summary,
         )
-        if self._seen_store is not None:
-            # Persist both pass and reject decisions so evaluated listings are not re-evaluated.
+        launches_browser = passed_gate and not self._config.evaluate_only
+        if self._seen_store is not None and not launches_browser:
+            # Browser sessions persist their own outcome, so navigation errors stay retryable.
             self._seen_store.mark_seen(
                 opportunity,
                 fit_score=evaluation.fit_score,
@@ -557,12 +581,14 @@ class ApplicationRunner:
         is_dead_listing = False
         is_location_restricted = False
         is_login_required = False
+        login_attempts: dict[str, _LoginAttempt] = {}
+        session_pages: list[Any] = []
 
         context = self._ensure_browser_context()
         try:
             page = self._acquire_session_page(context)
             context = self._browser_context or context  # May have been reopened above.
-            session_pages: list[Any] = [page]
+            session_pages.append(page)
             print(f"\nOpening application URL in Chrome: {opportunity.apply_url}")
             nav_response = page.goto(opportunity.apply_url, wait_until="domcontentloaded")
             page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
@@ -589,13 +615,13 @@ class ApplicationRunner:
                         restriction_reason=restriction_reason,
                     )
                 else:
-                    login_url = self._find_blocking_login_url(page, opportunity)
-                    if login_url is not None:
+                    wall_reason = self._find_blocking_wall(page, opportunity, login_attempts)
+                    if wall_reason is not None:
                         is_login_required = True
                         stop_reason = self._record_login_required(
                             opportunity=opportunity,
                             evaluation=evaluation,
-                            final_url=login_url,
+                            reason=wall_reason,
                         )
 
             for step_num in range(1, self._config.max_steps + 1):
@@ -679,6 +705,12 @@ class ApplicationRunner:
                 )
                 filled_fields_count += result.filled_fields_delta
                 all_executed_actions.extend(result.executed_actions)
+                self._track_login_attempt(
+                    login_attempts,
+                    domain=normalize_domain(url_before_step),
+                    step_num=step_num,
+                    executed_actions=result.executed_actions,
+                )
                 if result.executed_actions:
                     step_history.append(
                         f"Step {step_num}: {', '.join(result.executed_actions)}"
@@ -728,15 +760,27 @@ class ApplicationRunner:
                             restriction_reason=post_nav_restriction,
                         )
                         break
-                    post_nav_login_url = self._find_blocking_login_url(page, opportunity)
-                    if post_nav_login_url is not None:
+                    post_nav_wall = self._find_blocking_wall(page, opportunity, login_attempts)
+                    if post_nav_wall is not None:
                         is_login_required = True
                         stop_reason = self._record_login_required(
                             opportunity=opportunity,
                             evaluation=evaluation,
-                            final_url=post_nav_login_url,
+                            reason=post_nav_wall,
                         )
                         break
+
+                failed_login = self._find_failed_login(
+                    page, opportunity, login_attempts, step_num=step_num, result=result
+                )
+                if failed_login is not None:
+                    is_login_required = True
+                    stop_reason = self._record_login_required(
+                        opportunity=opportunity,
+                        evaluation=evaluation,
+                        reason=failed_login,
+                    )
+                    break
 
                 if result.should_stop:
                     stop_reason = result.reason
@@ -752,6 +796,10 @@ class ApplicationRunner:
                     closed_label = "expired/404"
                 print(f"[TAB CLOSED] Closed {closed_label} listing tab automatically.")
             else:
+                if self._seen_store is not None:
+                    self._seen_store.mark_seen(
+                        opportunity, fit_score=evaluation.fit_score, decision="pass"
+                    )
                 self._open_handoff_tabs += 1
                 self._handoff_to_user(
                     opportunity=opportunity,
@@ -762,6 +810,14 @@ class ApplicationRunner:
                     is_challenge=is_challenge,
                     wait_for_user=not keep_browser_open,
                 )
+        except PlaywrightError as exc:
+            if not session_pages:
+                raise  # The browser itself is unavailable, not just this listing.
+            self._close_session_tabs(session_pages)
+            message = f"[NAV ERROR] {opportunity.apply_url} {type(exc).__name__}"
+            logger.error(message)
+            print(f"\n{message}")
+            raise NavigationError(message) from exc
         finally:
             if not keep_browser_open:
                 self._close_shared_browser_context()
@@ -777,37 +833,90 @@ class ApplicationRunner:
         except Exception:
             return False
 
-    def _find_blocking_login_url(self, page: Any, opportunity: Opportunity) -> str | None:
-        """Return the login page URL when it blocks progress, or ``None`` to continue."""
-        reason = detect_login_wall(page, original_url=opportunity.apply_url)
-        if reason is None:
+    def _find_blocking_wall(
+        self,
+        page: Any,
+        opportunity: Opportunity,
+        login_attempts: dict[str, _LoginAttempt],
+    ) -> str | None:
+        """Return why a login or signup page blocks progress, or ``None`` when the session may continue."""
+        wall = detect_login_wall(page, original_url=opportunity.apply_url)
+        if wall is None:
             return None
         final_url = getattr(page, "url", "") or opportunity.apply_url
-        if self._has_vault_credential(final_url):
-            logger.info("[LOGIN WALL] vault credentials available for this site: %s", reason)
+        parts = urlparse(final_url)
+        location = f"{parts.hostname or ''}{parts.path}"
+        if is_signup_url(final_url):
+            return f"signup required ({location})"  # Never create accounts, even with a vault entry.
+        if not self._has_vault_credential(final_url):
+            return f"login required ({location})"
+        domain = normalize_domain(final_url)
+        if domain in self._login_attempted_domains and domain not in login_attempts:
+            return _login_failed_reason(domain)
+        logger.info("[LOGIN WALL] vault credentials available for this site: %s", wall)
+        return None
+
+    def _track_login_attempt(
+        self,
+        login_attempts: dict[str, _LoginAttempt],
+        *,
+        domain: str,
+        step_num: int,
+        executed_actions: Sequence[str],
+    ) -> None:
+        """Update login progress for ``domain`` from the actions one step executed."""
+        for executed in executed_actions:
+            if executed.startswith("fill_credential("):
+                attempt = login_attempts.setdefault(domain, _LoginAttempt(step=step_num))
+                attempt.step = step_num
+                attempt.password_filled |= executed.endswith("kind=password)")
+                self._login_attempted_domains.add(domain)
+            elif executed.startswith("click") and domain in login_attempts:
+                login_attempts[domain].submitted |= login_attempts[domain].password_filled
+
+    def _find_failed_login(
+        self,
+        page: Any,
+        opportunity: Opportunity,
+        login_attempts: dict[str, _LoginAttempt],
+        *,
+        step_num: int,
+        result: StepExecutionResult,
+    ) -> str | None:
+        """Return a stop reason when the login page is still showing after the one attempt."""
+        domain = normalize_domain(getattr(page, "url", ""))
+        attempt = login_attempts.get(domain)
+        if attempt is None or result.guardrail_triggered:
+            # A blocked submit button means nothing was sent: hand the filled form to the user.
             return None
-        return final_url
+        password_used = attempt.password_filled and (attempt.submitted or step_num > attempt.step)
+        if not (password_used or result.should_stop):
+            return None
+        if detect_login_wall(page, original_url=opportunity.apply_url) is None:
+            return None
+        page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)  # Grace period for slow logins.
+        if detect_login_wall(page, original_url=opportunity.apply_url) is None:
+            return None
+        return _login_failed_reason(domain)
 
     def _record_login_required(
         self,
         *,
         opportunity: Opportunity,
         evaluation: OpportunityEvaluation,
-        final_url: str,
+        reason: str,
     ) -> str:
-        """Persist ``decision='needs_verification'`` for a listing hidden behind a login page."""
+        """Persist ``decision='needs_verification'`` for a listing hidden behind a login or signup page."""
         if self._seen_store is not None:
             self._seen_store.mark_seen(
                 opportunity,
                 fit_score=evaluation.fit_score,
                 decision="needs_verification",
             )
-        parts = urlparse(final_url)
-        reason = f"login required ({parts.hostname or ''}{parts.path})"
         logger.warning(
             "Needs verification '%s' (%s): %s", opportunity.title, opportunity.apply_url, reason
         )
-        print(f"\n[LOGIN REQUIRED] {opportunity.title} — {opportunity.apply_url}")
+        print(f"\n[LOGIN REQUIRED] {opportunity.title} — {opportunity.apply_url} (reason={reason})")
         return f"{reason}; marked as needs_verification."
 
     def _record_dead_listing(
@@ -1047,6 +1156,10 @@ def _is_page_closed(page: Any) -> bool:
     return bool(getattr(page, "closed", False))
 
 
+def _login_failed_reason(domain: str) -> str:
+    return f"login failed or extra verification ({domain})"
+
+
 def _log_final_url(page: Any, original_url: str) -> None:
     """Log where navigation ended; INFO only when it differs from the listing URL."""
     final_url = getattr(page, "url", "")
@@ -1118,7 +1231,7 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d blocked=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d blocked=%d nav_errors=%d failed=%d unprocessed=%d",
         stats.stop_reason,
         stats.rounds_run,
         stats.evaluated,
@@ -1128,6 +1241,7 @@ def _print_run_summary(stats: RunStats) -> None:
         stats.prefiltered,
         stats.duplicates,
         stats.blocked,
+        stats.nav_errors,
         stats.failed,
         stats.unprocessed,
     )
@@ -1139,7 +1253,7 @@ def _print_run_summary(stats: RunStats) -> None:
         f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
         f"Needs Verification: {stats.needs_verification} | "
         f"Pre-filtered: {stats.prefiltered} | Duplicates: {stats.duplicates} | "
-        f"Blocked: {stats.blocked} | "
+        f"Blocked: {stats.blocked} | Nav Errors: {stats.nav_errors} | "
         f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
     )
     print(f"{'=' * 72}")

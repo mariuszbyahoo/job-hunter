@@ -67,6 +67,9 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _LOGIN_PATH_RE = re.compile(
     r"(?:^|[/_\-.])(?:log-?in|sign-?in)(?:\.[a-z0-9]+)?(?:/|$)", re.IGNORECASE
 )
+_SIGNUP_PATH_RE = re.compile(
+    r"(?:^|[/_\-.])(?:sign-?up|register|create-?account)(?:\.[a-z0-9]+)?(?:/|$)", re.IGNORECASE
+)
 _LOGIN_PHRASES: tuple[str, ...] = ("sign in", "log in", "zaloguj", "logowanie")
 
 
@@ -186,10 +189,19 @@ def detect_us_only_restriction(page: object) -> str | None:
     return None
 
 
-def detect_login_wall(page: object, *, original_url: str) -> str | None:
-    """Return a concise reason if ``page`` is a login page instead of the expected listing.
+def is_signup_url(url: str) -> bool:
+    """Return True when the URL path ends a segment with a signup token and is not a login page."""
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    return _SIGNUP_PATH_RE.search(path) is not None and _LOGIN_PATH_RE.search(path) is None
 
-    Matches a login token in the final URL path, or a visible password field together with
+
+def detect_login_wall(page: object, *, original_url: str) -> str | None:
+    """Return a concise reason if ``page`` is a login or signup page instead of the listing.
+
+    Matches a login or signup token in the final URL path, or a visible password field together with
     sign-in wording. Page errors count as no detection.
     """
     if page is None:
@@ -197,9 +209,10 @@ def detect_login_wall(page: object, *, original_url: str) -> str | None:
     try:
         page_url = str(page.url or "")  # type: ignore[attr-defined]
         path = urlsplit(page_url).path
-        if _LOGIN_PATH_RE.search(path):
+        is_signup = is_signup_url(page_url)
+        if is_signup or _LOGIN_PATH_RE.search(path):
             origin = "" if page_url == original_url else ", redirected from the listing"
-            return f"login page URL ({path}{origin})"
+            return f"{'signup' if is_signup else 'login'} page URL ({path}{origin})"
 
         if page.locator("input[type=password]:visible").count() == 0:  # type: ignore[attr-defined]
             return None

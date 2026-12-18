@@ -76,6 +76,8 @@ cp candidate.sample.json candidate.json
 # Edit .env (set GEMINI_API_KEY) and candidate.json (set your real details), and place your PDF resume in the project root
 ```
 
+Set `BLOCKED_DOMAINS=weworkremotely.com` in `.env` (comma-separated, or pass `--blocked-domains`) to skip those domains and their subdomains in every source.
+
 ## Running Autonomous Discovery
 
 Autonomous web discovery is enabled via `--discover` (and is also the default when no local `--opportunities`, `--feed`, or `--description-file` flag is passed).

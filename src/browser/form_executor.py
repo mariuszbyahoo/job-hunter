@@ -12,6 +12,7 @@ from src.browser.safety import is_forbidden_submit_control, is_safe_next_button_
 from src.config import DEFAULT_ACTION_SETTLE_WAIT_MS, DEFAULT_NAVIGATION_WAIT_MS
 from src.models import ControlMetadata, StepExecutionResult
 from src.schemas import FormAction
+from src.vault import normalize_domain
 
 if TYPE_CHECKING:
     from playwright.sync_api import Frame, Locator, Page
@@ -41,6 +42,8 @@ class FormExecutor:
         self._navigation_wait_ms = navigation_wait_ms
         self._vault = vault
         self._active_page: Page | None = None
+        # (domain, kind) pairs already filled; one login cycle per domain prevents lockouts.
+        self._used_credentials: set[tuple[str, str]] = set()
 
     @property
     def active_page(self) -> Page | None:
@@ -291,7 +294,7 @@ class FormExecutor:
         kind: str | None,
         executed: list[str],
     ) -> None:
-        """Fill username/password from local CredentialVault without logging secret values."""
+        """Fill username/password from the vault, at most once per domain, without logging values."""
         if kind not in {"username", "password"}:
             logger.warning(
                 "Skipping fill_credential on %s: invalid credential kind %r.",
@@ -305,7 +308,16 @@ class FormExecutor:
                 meta.field_id,
             )
             return
-        cred = self._vault.get_credential(getattr(page, "url", ""))
+        page_url = getattr(page, "url", "")
+        usage_key = (normalize_domain(page_url), kind)
+        if usage_key in self._used_credentials:
+            logger.warning(
+                "Skipping fill_credential on %s: %s was already used for this domain in this run.",
+                meta.field_id,
+                kind,
+            )
+            return
+        cred = self._vault.get_credential(page_url)
         if cred is None:
             logger.warning(
                 "Skipping fill_credential on %s: no stored credentials for current domain.",
@@ -313,7 +325,15 @@ class FormExecutor:
             )
             return
         secret_value = cred.username if kind == "username" else cred.password
-        locator.fill(secret_value)
+        try:
+            locator.fill(secret_value)
+        except Exception as exc:
+            # Playwright call logs can contain the typed value, so log only the error type.
+            logger.warning(
+                "fill_credential on %s failed: %s", meta.field_id, type(exc).__name__
+            )
+            return
+        self._used_credentials.add(usage_key)
         logger.info("Filled %s from local credential vault on %s.", kind, meta.field_id)
         executed.append(f"fill_credential({meta.field_id}, kind={kind})")
 

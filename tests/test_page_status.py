@@ -13,6 +13,7 @@ from src.browser.page_status import (
     detect_login_wall,
     detect_us_only_restriction,
     expand_remote_location_restrictions,
+    is_signup_url,
     normalize_page_text,
 )
 from src.config import AppConfig
@@ -779,6 +780,32 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
         for case, page, is_wall in cases:
             with self.subTest(case=case):
                 self.assertEqual(detect_login_wall(page, original_url=apply_url) is not None, is_wall)
+
+        arc_signup = (
+            "https://arc.dev/signup?publicRandomKey=omkk00rxnn&isExternalJob=true"
+            "&to=https%3A%2F%2Farc.dev%2Fremote-jobs%2Fj%2Fredirect%2Fomkk00rxnn"
+        )
+        # (case, url, is_wall, is_signup)
+        signup_cases = [
+            ("happy: arc.dev signup", arc_signup, True, True),
+            ("happy: WWR register", "https://weworkremotely.com/job-seekers/account/register?alert=x", True, True),
+            ("boundary: sign-up, trailing slash", "https://x.example/Sign-Up/", True, True),
+            ("boundary: create-account", "https://x.example/create-account", True, True),
+            ("boundary: extension", "https://x.example/js/js_register.aspx", True, True),
+            ("boundary: login wins over signup", "https://x.example/register/login", True, False),
+            ("boundary: plain login", "https://x.example/login", True, False),
+            ("invalid: empty", "", False, False),
+            ("invalid: malformed", "https://[bad/signup", False, False),
+            ("guardrail: registered nurse job", "https://x.example/jobs/registered-nurse-123", False, False),
+            ("guardrail: blog slug", "https://x.example/blog/signup-flow-ux", False, False),
+            ("guardrail: job slug", "https://x.example/careers/register-interest-engineer", False, False),
+            ("guardrail: signup only in query", "https://x.example/jobs/1?next=/signup", False, False),
+        ]
+        for case, url, is_wall, is_signup in signup_cases:
+            with self.subTest(case=case):
+                reason = detect_login_wall(make_page(url), original_url=apply_url)
+                self.assertEqual(reason is not None, is_wall)
+                self.assertIs(is_signup_url(url), is_signup)
 
         with self.subTest(case="reason distinguishes a redirect from a direct login URL"):
             login = "https://x.example/login"

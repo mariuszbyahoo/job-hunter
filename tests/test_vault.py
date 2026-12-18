@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
@@ -208,6 +209,64 @@ class TestCredentialVaultAndFillCredential(unittest.TestCase):
                 joined_logs = "\n".join(log_ctx.output)
                 self.assertNotIn(secret_pw, joined_logs)
                 self.assertNotIn(secret_user, joined_logs)
+
+    def test_fill_credential_runs_once_per_kind_and_domain(self) -> None:
+        secrets = {"username": "vault-user-x", "password": "vault-pass-x"}
+
+        def control(field_id: str) -> ControlMetadata:
+            return ControlMetadata(
+                field_id=field_id, frame_idx=0, frame_url="", tag="input", role="", control_type="text",
+                name="", element_id="", label=field_id, placeholder="", required=True, current_value="",
+            )
+
+        def run(executor: FormExecutor, url: str, kinds: tuple[str, ...], locator: object) -> tuple[str, ...]:
+            page = _FakePage(url, {'[data-ai-field-id="f_x"]': locator})
+            return executor.execute(
+                page=page,  # type: ignore[arg-type]
+                frame_map={0: page},  # type: ignore[dict-item]
+                controls=[control("f_x")],
+                cv_pdf_path=None,
+                actions=[
+                    FormAction(field_id="f_x", action="fill_credential", value=kind, reasoning="Login")
+                    for kind in kinds
+                ],
+            ).executed_actions
+
+        def make_executor() -> FormExecutor:
+            vault = SimpleNamespace(get_credential=lambda _url: SimpleNamespace(**secrets))
+            return FormExecutor(action_wait_ms=0, vault=vault)  # type: ignore[arg-type]
+
+        login, both = "https://www.example.com/login", ("username", "password")
+        # (case, [(url, kinds), ...], expected fills in total)
+        cases = [
+            ("happy: one full cycle", [(login, both)], 2),
+            ("boundary: username and password on separate steps", [(login, both[:1]), (login, both[1:])], 2),
+            ("boundary: another domain gets its own cycle", [(login, both), ("https://other.org/login", both)], 4),
+            ("invalid: unknown kind does not use up the cycle", [(login, ("token",)), (login, both)], 2),
+            ("guardrail: second cycle refused", [(login, both), (login, both)], 2),
+            ("guardrail: www and path variants are one domain", [(login, both), ("https://example.com/signin", both)], 2),
+            ("guardrail: repeat within one step refused", [(login, ("password", "password"))], 1),
+        ]
+        for case, steps, expected_fills in cases:
+            with self.subTest(case=case), self.assertLogs("src.browser.form_executor", "INFO") as logs:
+                locator, executor = _FakeLocator(), make_executor()
+                for url, kinds in steps:
+                    run(executor, url, kinds, locator)
+                self.assertEqual(len(locator.calls), expected_fills)
+                for secret in secrets.values():
+                    self.assertNotIn(secret, "\n".join(logs.output))
+
+        with (
+            self.subTest(case="guardrail: a failing fill never logs the typed value"),
+            self.assertLogs("src.browser.form_executor", "WARNING") as logs,
+        ):
+            failing = _FakeLocator()
+            failing.fill = mock.Mock(  # type: ignore[method-assign]
+                side_effect=RuntimeError('Timeout. Call log: fill("vault-pass-x")')
+            )
+            self.assertEqual(run(make_executor(), login, ("password",), failing), ())
+            self.assertIn("RuntimeError", "\n".join(logs.output))
+            self.assertNotIn("vault-pass-x", "\n".join(logs.output))
 
 
 if __name__ == "__main__":

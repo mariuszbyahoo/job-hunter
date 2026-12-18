@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
+from urllib.parse import urlsplit
 
 from src.prefilter import US_WORK_AUTH_RESTRICTION_PATTERNS
 
@@ -61,6 +62,12 @@ _BODY_404_NOT_FOUND_RE = re.compile(
 )
 _SCRIPT_STYLE_RE = re.compile(r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+# The token must end its path segment, so "/js/js_login.aspx" matches but "/blog/login-tips" does not.
+_LOGIN_PATH_RE = re.compile(
+    r"(?:^|[/_\-.])(?:log-?in|sign-?in)(?:\.[a-z0-9]+)?(?:/|$)", re.IGNORECASE
+)
+_LOGIN_PHRASES: tuple[str, ...] = ("sign in", "log in", "zaloguj", "logowanie")
 
 
 def normalize_page_text(text: str) -> str:
@@ -176,6 +183,32 @@ def detect_us_only_restriction(page: object) -> str | None:
         match = pattern.search(norm_body)
         if match is not None:
             return f"US-only/work-authorization restriction matched ({match.group(0)!r})"
+    return None
+
+
+def detect_login_wall(page: object, *, original_url: str) -> str | None:
+    """Return a concise reason if ``page`` is a login page instead of the expected listing.
+
+    Matches a login token in the final URL path, or a visible password field together with
+    sign-in wording. Page errors count as no detection.
+    """
+    if page is None:
+        return None
+    try:
+        page_url = str(page.url or "")  # type: ignore[attr-defined]
+        path = urlsplit(page_url).path
+        if _LOGIN_PATH_RE.search(path):
+            origin = "" if page_url == original_url else ", redirected from the listing"
+            return f"login page URL ({path}{origin})"
+
+        if page.locator("input[type=password]:visible").count() == 0:  # type: ignore[attr-defined]
+            return None
+        text = normalize_page_text(f"{page.title()} {extract_visible_body_text(page)}")  # type: ignore[attr-defined]
+    except Exception:
+        return None
+    for phrase in _LOGIN_PHRASES:
+        if phrase in text:
+            return f"password form with login wording ({phrase!r})"
     return None
 
 

@@ -87,6 +87,28 @@ class TestAppConfig(unittest.TestCase):
                 with self.assertRaises(ConfigurationError):
                     AppConfig.from_env(env_file=None)
 
+    def test_blocked_domains_from_env_and_override(self) -> None:
+        # (case, env value, override, expected)
+        cases = [
+            ("happy: env csv", "weworkremotely.com,Example.ORG", None, ("weworkremotely.com", "example.org")),
+            ("boundary: unset", None, None, ()),
+            ("boundary: override wins", "weworkremotely.com", ("other.com",), ("other.com",)),
+            ("boundary: empty override unblocks", "weworkremotely.com", (), ()),
+            ("invalid: blank entries ignored", " , weworkremotely.com,, ", None, ("weworkremotely.com",)),
+            ("invalid: only separators", " , ,", None, ()),
+            ("guardrail: look-alike kept verbatim", "notweworkremotely.com", None, ("notweworkremotely.com",)),
+        ]
+        for case, env_value, override, expected in cases:
+            env = {"GEMINI_API_KEY": "k"}
+            if env_value is not None:
+                env["BLOCKED_DOMAINS"] = env_value
+            with (
+                self.subTest(case=case),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("dotenv.load_dotenv"),
+            ):
+                self.assertEqual(AppConfig.from_env(blocked_domains=override).blocked_domains, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -15,8 +15,9 @@ from src.discovery.api_providers import (
     is_strictly_non_tech_tags,
     matches_remotive_category,
 )
-from src.discovery.base import DiscoveryConfig
+from src.discovery.base import DiscoveryConfig, is_blocked_domain
 from src.discovery.orchestrator import OpportunityDiscovery, build_default_providers
+from src.discovery.query_builder import SearchQuery
 from src.discovery.search_provider import (
     ALLOWED_SEARCH_ENGINES,
     DEFAULT_SEARCH_QUERY_DELAY_SECONDS,
@@ -437,6 +438,103 @@ class TestDiscoveryProvidersAndOrchestrator(unittest.TestCase):
             re_run = ignore_seen_discovery.discover(ctx)
             self.assertEqual(re_run.skipped_seen_count, 0)
             self.assertEqual([o.id for o in re_run.opportunities], ["a1", "b1", "a2"])
+
+    def test_noisy_search_url_fails_closed_on_unparseable_urls(self) -> None:
+        cases = [
+            ("happy: valid posting kept", "https://boards.greenhouse.io/northstar/jobs/4123456", False),
+            ("boundary: valid IPv6 host kept", "https://[::1]/jobs/1", False),
+            ("boundary: malformed IPv6 host", "https://[bad/jobs/1", True),
+            ("invalid: empty", "", True),
+            ("invalid: garbage without a host", "not a url", True),
+            ("guardrail: malformed host cannot hide behind a job path", "https://]bad[/job/1", True),
+        ]
+        for case, url, expected in cases:
+            with self.subTest(case=case):
+                self.assertIs(is_noisy_search_url(url), expected)
+
+    def test_malformed_search_hit_does_not_drop_the_other_hits(self) -> None:
+        def hit(name: str, url: str) -> RawSearchHit:
+            return RawSearchHit(title=f"{name} Engineer", url=url, snippet=f"{name} role")
+
+        provider = WebSearchProvider(
+            search_backend=lambda _query, _max, _timeout: [
+                hit("Python", "https://jobs.lever.co/acme/1"),
+                hit("Broken", "https://[bad/jobs/2"),
+                hit("Rust", "https://jobs.lever.co/acme/3"),
+            ],
+            query_delay_seconds=0.0,
+        )
+        items = provider.discover_with_queries([SearchQuery("python remote", "software_engineer")], limit=5)
+        self.assertEqual(
+            [item.apply_url for item in items],
+            ["https://jobs.lever.co/acme/1", "https://jobs.lever.co/acme/3"],
+        )
+
+    def test_virtualvocations_listing_pages_are_filtered(self) -> None:
+        base = "https://virtualvocations.com"
+        cases = [
+            ("happy: q list", f"{base}/q-remote-senior-net-full-stack-developer-jobs.html", True),
+            ("happy: q list 2", f"{base}/q-remote-senior-net-full-stack-engineer-jobs.html", True),
+            ("happy: faceted list", f"{base}/jobs/q-.net+remote+europe+jobs/c-senior+level/c-staffing+agency", True),
+            ("boundary: single job", f"{base}/job/c-net-software-engineer-2826921-i.html", False),
+            ("boundary: single job 2", f"{base}/job/senior-full-stack-net-developer-3204121-i.html", False),
+            ("boundary: www and query", "https://www.virtualvocations.com/q-remote-net-jobs.html?p=2", True),
+            ("invalid: empty", "", False),
+            ("invalid: malformed", "https://[virtualvocations.com/q-x-jobs.html", False),
+            ("guardrail: look-alike host", "https://notvirtualvocations.com/q-remote-net-jobs.html", False),
+            ("guardrail: suffix host", "https://virtualvocations.com.evil.example/q-remote-net-jobs.html", False),
+        ]
+        for case, url, expected in cases:
+            with self.subTest(case=case):
+                self.assertIs(is_job_board_listing_url(url), expected)
+
+    def test_is_blocked_domain_contract(self) -> None:
+        wwr = ("weworkremotely.com",)
+        cases = [
+            ("happy: exact host", "https://weworkremotely.com/remote-jobs/1", wwr, True),
+            ("boundary: subdomain", "https://jobs.weworkremotely.com/1", wwr, True),
+            ("boundary: uppercase host", "https://WeWorkRemotely.COM/1", wwr, True),
+            ("boundary: www prefix", "https://www.weworkremotely.com/1", wwr, True),
+            ("boundary: port", "https://weworkremotely.com:443/1", wwr, True),
+            ("boundary: www and case in blocklist", "https://weworkremotely.com/1", ("WWW.WeWorkRemotely.com",), True),
+            ("boundary: empty blocklist", "https://weworkremotely.com/1", (), False),
+            ("invalid: empty url", "", wwr, False),
+            ("invalid: malformed url", "https://[bad/jobs", wwr, False),
+            ("invalid: not a url", "not a url", wwr, False),
+            ("invalid: blank entries", "https://example.com/1", ("", "  "), False),
+            ("guardrail: prefix look-alike", "https://notweworkremotely.com/1", wwr, False),
+            ("guardrail: suffix look-alike", "https://weworkremotely.com.evil.example/1", wwr, False),
+            ("guardrail: domain only in query", "https://example.com/?u=weworkremotely.com", wwr, False),
+        ]
+        for case, url, blocked, expected in cases:
+            with self.subTest(case=case):
+                self.assertIs(is_blocked_domain(url, blocked), expected)
+
+    def test_discovery_drops_blocked_domains_before_capping_results(self) -> None:
+        def opp(opp_id: str, url: str, title: str) -> Opportunity:
+            return Opportunity(opp_id, title, opp_id, url, f"{title} role", source_name="web_search")
+
+        items = [
+            opp("wwr", "https://weworkremotely.com/remote-jobs/1", "Python Developer"),
+            opp("wwr_sub", "https://jobs.weworkremotely.com/2", "Rust Engineer"),
+            opp("lookalike", "https://notweworkremotely.com/3", "Data Architect"),
+            opp("ok", "https://example.com/4", "Security Consultant"),
+        ]
+        # (case, blocklist, expected ids, expected blocked_count)
+        cases = [
+            ("happy/guardrail: blocked items free their slots", ("weworkremotely.com",), ["lookalike", "ok"], 2),
+            ("boundary: empty blocklist is a no-op", (), ["wwr", "wwr_sub"], 0),
+            ("invalid: blank entries ignored", ("",), ["wwr", "wwr_sub"], 0),
+        ]
+        for case, blocked, expected_ids, blocked_count in cases:
+            with self.subTest(case=case):
+                result = OpportunityDiscovery(
+                    providers=[_StaticProvider("web_search", items)],
+                    max_results=2,
+                    blocked_domains=blocked,
+                ).discover(_sample_context())
+                self.assertEqual([o.id for o in result.opportunities], expected_ids)
+                self.assertEqual(result.blocked_count, blocked_count)
 
     def test_build_default_providers_and_search_backends_offline(self) -> None:
         cfg = DiscoveryConfig(

@@ -71,6 +71,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     discovery_group.add_argument(
+        "--blocked-domains",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated domains (including their subdomains) to skip from every source; "
+            "overrides BLOCKED_DOMAINS. Pass an empty string to unblock all."
+        ),
+    )
+    discovery_group.add_argument(
         "--target-matches",
         type=int,
         default=None,
@@ -419,6 +428,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.providers.strip()
             else None
         )
+        cli_blocked_domains = (
+            tuple(d.strip().lower() for d in args.blocked_domains.split(",") if d.strip())
+            if args.blocked_domains is not None
+            else None
+        )
         config = AppConfig.from_env(
             min_score=args.min_score,
             max_steps=args.max_steps,
@@ -436,6 +450,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             discovery_providers=cli_provider_tuple,
             gemini_model=args.model,
             evaluate_only=args.evaluate_only,
+            blocked_domains=cli_blocked_domains,
         )
 
         candidate_context = CandidateLoader(search_dir=Path.cwd()).load(
@@ -476,6 +491,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_results=discovery_cfg.max_results,
                 per_provider_limit=discovery_cfg.per_provider_limit,
                 ignore_seen=discovery_cfg.ignore_seen,
+                blocked_domains=config.blocked_domains,
             )
             print(
                 f"Discovering opportunities via: {', '.join(p.provider_name for p in providers)} "
@@ -496,7 +512,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary_line = (
                 f"Discovery summary: {len(discovered_opportunities)} selected | "
                 f"raw=[{counts_str}] | duplicates={disc_result.duplicate_count} | "
-                f"skipped_seen={disc_result.skipped_seen_count}"
+                f"skipped_seen={disc_result.skipped_seen_count} | "
+                f"blocked={disc_result.blocked_count}"
             )
             logging.info(summary_line)
             print(summary_line)

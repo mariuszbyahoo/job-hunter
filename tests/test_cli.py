@@ -184,6 +184,42 @@ class TestCliHelpersAndMain(unittest.TestCase):
             passed_opps = run_all_mock.call_args.args[0]
             self.assertEqual([o.id for o in passed_opps], ["remotive_99"])
 
+    def test_blocked_domains_flag_reaches_discovery_and_runner(self) -> None:
+        # (case, extra argv, expected blocklist); BLOCKED_DOMAINS=env.example is always set.
+        cases = [
+            ("happy: flag overrides env", ["--blocked-domains", "WeWorkRemotely.com,other.com"], ("weworkremotely.com", "other.com")),
+            ("boundary: flag omitted uses env", [], ("env.example",)),
+            ("boundary: empty flag unblocks", ["--blocked-domains", ""], ()),
+            ("invalid: blank entries ignored", ["--blocked-domains", " ,a.com,,"], ("a.com",)),
+        ]
+        for case, extra, expected in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                cand_json = root / "candidate.json"
+                cand_json.write_text(
+                    json.dumps({"full_name": "Alex", "email": "alex@example.com"}), encoding="utf-8"
+                )
+                with (
+                    mock.patch.dict(
+                        "os.environ",
+                        {"GEMINI_API_KEY": "test-key", "BLOCKED_DOMAINS": "env.example"},
+                        clear=True,
+                    ),
+                    mock.patch("dotenv.load_dotenv"),
+                    mock.patch.object(CLI.Path, "cwd", return_value=root),
+                    mock.patch.object(CLI.genai, "Client", return_value=object()),
+                    mock.patch.object(CLI, "OpportunityDiscovery") as discovery_cls,
+                    mock.patch.object(CLI, "ApplicationRunner") as runner_cls,
+                ):
+                    discovery_cls.return_value.discover.return_value = DiscoveryResult(
+                        opportunities=[Opportunity("1", "Dev", "Org", "https://example.com/1", "Desc")]
+                    )
+                    argv = ["--discover", "--providers", "remotive", "--candidate-json", str(cand_json)]
+                    argv += ["--seen-db", str(root / "seen.db"), "--log-dir", str(root / "logs"), *extra]
+                    self.assertEqual(CLI.main(argv), 0)
+                self.assertEqual(discovery_cls.call_args.kwargs["blocked_domains"], expected)
+                self.assertEqual(runner_cls.call_args.kwargs["config"].blocked_domains, expected)
+
     def test_main_handles_manual_opportunities_opportunity_id_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

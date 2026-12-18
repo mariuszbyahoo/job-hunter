@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -91,6 +92,22 @@ class DiscoveryResult:
     provider_errors: dict[str, str] = field(default_factory=dict)
     duplicate_count: int = 0
     skipped_seen_count: int = 0
+    blocked_count: int = 0
+
+
+def is_blocked_domain(url: str, blocked: Iterable[str]) -> bool:
+    """Return True when the host of ``url`` equals, or is a subdomain of, a blocked domain."""
+    try:
+        host = (urlsplit(url.strip()).hostname or "").removeprefix("www.")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    for entry in blocked:
+        domain = entry.strip().lower().removeprefix("www.")
+        if domain and (host == domain or host.endswith(f".{domain}")):
+            return True
+    return False
 
 
 def normalize_opportunity_url(raw_url: str) -> str:

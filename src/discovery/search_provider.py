@@ -48,6 +48,7 @@ _AD_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
 _LISTING_PAGE_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("totaljobs.com", re.compile(r"/jobs(?:/|$)")),
     ("builtin.com", re.compile(r"/jobs(?:/|$)")),
+    ("virtualvocations.com", re.compile(r"/q-[^/]+-jobs\.html$|/jobs/q-")),
 )
 
 
@@ -88,7 +89,10 @@ def is_noisy_search_url(url: str) -> bool:
     if not cleaned:
         return True
 
-    parts = urlsplit(cleaned)
+    try:
+        parts = urlsplit(cleaned)
+    except ValueError:
+        return True
     host = parts.netloc.lower().removeprefix("www.")
     path = parts.path.lower()
     query = parts.query.lower()

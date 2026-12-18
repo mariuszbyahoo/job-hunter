@@ -14,6 +14,7 @@ from src.discovery.base import (
     DiscoveryConfig,
     DiscoveryResult,
     OpportunityProvider,
+    is_blocked_domain,
     normalize_opportunity_url,
 )
 from src.discovery.deduplicator import NearDuplicateDetector
@@ -76,12 +77,14 @@ class OpportunityDiscovery:
         max_results: int = 15,
         per_provider_limit: int = 15,
         ignore_seen: bool = False,
+        blocked_domains: Sequence[str] = (),
     ) -> None:
         self._providers = list(providers)
         self._seen_store = seen_store
         self._max_results = max_results
         self._per_provider_limit = per_provider_limit
         self._ignore_seen = ignore_seen
+        self._blocked_domains = tuple(blocked_domains)
 
     def discover(self, candidate_context: CandidateContext) -> DiscoveryResult:
         """Fetch, deduplicate, filter unseen, and round-robin interleave opportunities."""
@@ -117,6 +120,7 @@ class OpportunityDiscovery:
         deduped: list[Opportunity] = []
         duplicate_count = 0
         skipped_seen_count = 0
+        blocked_count = 0
 
         initial_fps = (
             self._seen_store.list_fingerprints()
@@ -126,6 +130,9 @@ class OpportunityDiscovery:
         twin_detector = NearDuplicateDetector(initial_fingerprints=initial_fps)
 
         for opp in interleaved:
+            if is_blocked_domain(opp.apply_url, self._blocked_domains):
+                blocked_count += 1
+                continue
             url_key = normalize_opportunity_url(opp.apply_url)
             id_key = opp.id.strip().lower()
             if (url_key and url_key in seen_keys_in_run) or (id_key and id_key in seen_keys_in_run):
@@ -161,6 +168,7 @@ class OpportunityDiscovery:
             provider_errors=provider_errors,
             duplicate_count=duplicate_count,
             skipped_seen_count=skipped_seen_count,
+            blocked_count=blocked_count,
         )
 
 

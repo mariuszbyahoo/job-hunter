@@ -20,11 +20,12 @@ from src.browser.form_executor import FormExecutor
 from src.browser.form_planner import FormPlanner
 from src.browser.page_status import (
     detect_expired_or_missing_listing,
+    detect_login_wall,
     detect_us_only_restriction,
     expand_remote_location_restrictions,
 )
 from src.config import AppConfig, DEFAULT_PAGE_LOAD_WAIT_MS
-from src.discovery.base import normalize_opportunity_url
+from src.discovery.base import is_blocked_domain, normalize_opportunity_url
 from src.discovery.deduplicator import NearDuplicateDetector
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import EvaluationError, OpportunityEvaluator, passes_application_gate
@@ -79,6 +80,7 @@ class RunStats:
     duplicates: int = 0
     rounds_run: int = 1
     needs_verification: int = 0
+    blocked: int = 0
 
 
 class ApplicationRunner:
@@ -113,6 +115,8 @@ class ApplicationRunner:
         self._browser_context: Any = None
         self._open_handoff_tabs: int = 0
         self._is_cdp_attached: bool = False
+        # id -> page; holding the reference keeps a closed tab's id from being recycled.
+        self._runner_pages: dict[int, Any] = {}
 
     @property
     def last_run_stats(self) -> RunStats | None:
@@ -138,6 +142,7 @@ class ApplicationRunner:
         failed = 0
         prefiltered = 0
         duplicates = 0
+        blocked = 0
         attempts = 0
         unprocessed = 0
         rounds_run = 1
@@ -175,6 +180,15 @@ class ApplicationRunner:
                         break
 
                     batch_consumed += 1
+
+                    # 0. Blocked domains are not persisted, so unblocking makes them eligible again.
+                    if is_blocked_domain(opportunity.apply_url, self._config.blocked_domains):
+                        blocked += 1
+                        host = urlparse(opportunity.apply_url).hostname
+                        logger.info("[BLOCKED DOMAIN SKIP] %s", host)
+                        print(f"[BLOCKED DOMAIN SKIP] {host}")
+                        continue
+
                     norm_url = normalize_opportunity_url(opportunity.apply_url)
 
                     # 1. In-run normalized URL guard (works even with --ignore-seen or no DB).
@@ -337,6 +351,7 @@ class ApplicationRunner:
                 duplicates=duplicates,
                 rounds_run=rounds_run,
                 needs_verification=needs_verification,
+                blocked=blocked,
             )
             self._last_run_stats = stats
             _print_run_summary(stats)
@@ -448,7 +463,18 @@ class ApplicationRunner:
         return self._browser_context
 
     def _acquire_session_page(self, context: Any) -> Any:
-        """Reuse an open initial tab when no handoff tabs exist; else open a fresh tab."""
+        """Open a runner-owned tab (CDP), or reuse the persistent context's initial tab."""
+        if self._is_cdp_attached:
+            # Existing tabs in an attached Chrome belong to the user: never reuse them.
+            try:
+                page = context.new_page()
+            except Exception as exc:
+                logger.warning("Could not open a Chrome tab (%s); reattaching once.", exc)
+                self._close_shared_browser_context()
+                page = self._ensure_browser_context().new_page()
+            self._runner_pages[id(page)] = page
+            return page
+
         open_pages = [p for p in context.pages if not _is_page_closed(p)]
         if self._open_handoff_tabs == 0 and open_pages:
             return open_pages[0]
@@ -461,6 +487,27 @@ class ApplicationRunner:
             fresh_open = [p for p in fresh_context.pages if not _is_page_closed(p)]
             return fresh_open[0] if fresh_open else fresh_context.new_page()
 
+    def _owns_page(self, page: Any) -> bool:
+        """Return True when the runner may close ``page`` (always outside CDP mode)."""
+        return not self._is_cdp_attached or id(page) in self._runner_pages
+
+    def _track_popup(self, page: Any) -> None:
+        """Register a tab as runner-owned when another runner-owned tab opened it."""
+        try:
+            opener = page.opener()
+        except Exception:
+            return
+        if opener is not None and id(opener) in self._runner_pages:
+            self._runner_pages[id(page)] = page
+
+    def _close_session_tabs(self, pages: Sequence[Any]) -> None:
+        """Close this session's tabs, newest first, leaving tabs the runner did not create."""
+        for page in reversed(pages):
+            if self._owns_page(page):
+                _safe_close_page(page)
+            else:
+                logger.info("Leaving a tab open that the runner did not create.")
+
     def _close_shared_browser_context(self) -> None:
         """Detach Playwright (CDP) or close persistent browser context cleanly."""
         context = self._browser_context
@@ -470,6 +517,7 @@ class ApplicationRunner:
         self._playwright_cm = None
         self._open_handoff_tabs = 0
         self._is_cdp_attached = False
+        self._runner_pages = {}
         try:
             if context is not None and not was_cdp:
                 context.close()
@@ -508,14 +556,17 @@ class ApplicationRunner:
         is_challenge = False
         is_dead_listing = False
         is_location_restricted = False
+        is_login_required = False
 
         context = self._ensure_browser_context()
         try:
             page = self._acquire_session_page(context)
+            context = self._browser_context or context  # May have been reopened above.
             session_pages: list[Any] = [page]
             print(f"\nOpening application URL in Chrome: {opportunity.apply_url}")
             nav_response = page.goto(opportunity.apply_url, wait_until="domcontentloaded")
             page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
+            _log_final_url(page, opportunity.apply_url)
 
             dead_reason = detect_expired_or_missing_listing(page, response=nav_response)
             if dead_reason is not None:
@@ -537,9 +588,18 @@ class ApplicationRunner:
                         page_url=getattr(page, "url", "") or opportunity.apply_url,
                         restriction_reason=restriction_reason,
                     )
+                else:
+                    login_url = self._find_blocking_login_url(page, opportunity)
+                    if login_url is not None:
+                        is_login_required = True
+                        stop_reason = self._record_login_required(
+                            opportunity=opportunity,
+                            evaluation=evaluation,
+                            final_url=login_url,
+                        )
 
             for step_num in range(1, self._config.max_steps + 1):
-                if is_dead_listing or is_location_restricted:
+                if is_dead_listing or is_location_restricted or is_login_required:
                     break
 
                 challenge_reason = detect_bot_challenge(page)
@@ -576,14 +636,9 @@ class ApplicationRunner:
                     break
 
                 screenshot_bytes = page.screenshot(full_page=False, type="png")
-                vault_has_creds = False
-                if self._vault is not None:
-                    try:
-                        vault_has_creds = self._vault.has_credential(
-                            getattr(page, "url", "") or opportunity.apply_url
-                        )
-                    except Exception:
-                        vault_has_creds = False
+                vault_has_creds = self._has_vault_credential(
+                    getattr(page, "url", "") or opportunity.apply_url
+                )
                 plan = self._planner.plan_step(
                     screenshot_bytes=screenshot_bytes,
                     controls=controls,
@@ -640,6 +695,7 @@ class ApplicationRunner:
                     page = switched_page
                     if all(page is not tracked for tracked in session_pages):
                         session_pages.append(page)
+                        self._track_popup(page)
                     last_action_signature = None
                     navigated = True
                     new_url = getattr(page, "url", "new tab")
@@ -650,6 +706,7 @@ class ApplicationRunner:
                     navigated = True
 
                 if navigated:
+                    _log_final_url(page, opportunity.apply_url)
                     post_nav_dead = detect_expired_or_missing_listing(page)
                     if post_nav_dead is not None:
                         is_dead_listing = True
@@ -671,17 +728,28 @@ class ApplicationRunner:
                             restriction_reason=post_nav_restriction,
                         )
                         break
+                    post_nav_login_url = self._find_blocking_login_url(page, opportunity)
+                    if post_nav_login_url is not None:
+                        is_login_required = True
+                        stop_reason = self._record_login_required(
+                            opportunity=opportunity,
+                            evaluation=evaluation,
+                            final_url=post_nav_login_url,
+                        )
+                        break
 
                 if result.should_stop:
                     stop_reason = result.reason
                     break
 
-            if is_dead_listing or is_location_restricted:
-                for dead_tab in reversed(session_pages):
-                    _safe_close_page(dead_tab)
-                closed_label = (
-                    "US-only/restricted" if is_location_restricted else "expired/404"
-                )
+            if is_dead_listing or is_location_restricted or is_login_required:
+                self._close_session_tabs(session_pages)
+                if is_login_required:
+                    closed_label = "login-required"
+                elif is_location_restricted:
+                    closed_label = "US-only/restricted"
+                else:
+                    closed_label = "expired/404"
                 print(f"[TAB CLOSED] Closed {closed_label} listing tab automatically.")
             else:
                 self._open_handoff_tabs += 1
@@ -698,7 +766,49 @@ class ApplicationRunner:
             if not keep_browser_open:
                 self._close_shared_browser_context()
 
-        return stop_reason, all_executed_actions, is_dead_listing
+        return stop_reason, all_executed_actions, is_dead_listing or is_login_required
+
+    def _has_vault_credential(self, url: str) -> bool:
+        """Boolean-only vault lookup; credential values never leave the vault here."""
+        if self._vault is None:
+            return False
+        try:
+            return self._vault.has_credential(url)
+        except Exception:
+            return False
+
+    def _find_blocking_login_url(self, page: Any, opportunity: Opportunity) -> str | None:
+        """Return the login page URL when it blocks progress, or ``None`` to continue."""
+        reason = detect_login_wall(page, original_url=opportunity.apply_url)
+        if reason is None:
+            return None
+        final_url = getattr(page, "url", "") or opportunity.apply_url
+        if self._has_vault_credential(final_url):
+            logger.info("[LOGIN WALL] vault credentials available for this site: %s", reason)
+            return None
+        return final_url
+
+    def _record_login_required(
+        self,
+        *,
+        opportunity: Opportunity,
+        evaluation: OpportunityEvaluation,
+        final_url: str,
+    ) -> str:
+        """Persist ``decision='needs_verification'`` for a listing hidden behind a login page."""
+        if self._seen_store is not None:
+            self._seen_store.mark_seen(
+                opportunity,
+                fit_score=evaluation.fit_score,
+                decision="needs_verification",
+            )
+        parts = urlparse(final_url)
+        reason = f"login required ({parts.hostname or ''}{parts.path})"
+        logger.warning(
+            "Needs verification '%s' (%s): %s", opportunity.title, opportunity.apply_url, reason
+        )
+        print(f"\n[LOGIN REQUIRED] {opportunity.title} — {opportunity.apply_url}")
+        return f"{reason}; marked as needs_verification."
 
     def _record_dead_listing(
         self,
@@ -937,6 +1047,13 @@ def _is_page_closed(page: Any) -> bool:
     return bool(getattr(page, "closed", False))
 
 
+def _log_final_url(page: Any, original_url: str) -> None:
+    """Log where navigation ended; INFO only when it differs from the listing URL."""
+    final_url = getattr(page, "url", "")
+    level = logging.DEBUG if final_url == original_url else logging.INFO
+    logger.log(level, "Navigation: apply_url=%s final_url=%s", original_url, final_url)
+
+
 def _safe_detect_dead_listing(page: Any) -> str | None:
     """Per-step expired/removed-listing recheck; detector errors count as no detection."""
     try:
@@ -1001,7 +1118,7 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d blocked=%d failed=%d unprocessed=%d",
         stats.stop_reason,
         stats.rounds_run,
         stats.evaluated,
@@ -1010,6 +1127,7 @@ def _print_run_summary(stats: RunStats) -> None:
         stats.needs_verification,
         stats.prefiltered,
         stats.duplicates,
+        stats.blocked,
         stats.failed,
         stats.unprocessed,
     )
@@ -1021,6 +1139,7 @@ def _print_run_summary(stats: RunStats) -> None:
         f"(Qualified: {stats.qualified} | Rejected: {stats.rejected} | "
         f"Needs Verification: {stats.needs_verification} | "
         f"Pre-filtered: {stats.prefiltered} | Duplicates: {stats.duplicates} | "
+        f"Blocked: {stats.blocked} | "
         f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
     )
     print(f"{'=' * 72}")

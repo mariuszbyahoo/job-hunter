@@ -10,6 +10,7 @@ from unittest import mock
 
 from src.browser.page_status import (
     detect_expired_or_missing_listing,
+    detect_login_wall,
     detect_us_only_restriction,
     expand_remote_location_restrictions,
     normalize_page_text,
@@ -738,6 +739,52 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
                     for tracked_page in pages:
                         self.assertTrue(tracked_page.closed)
 
+    def test_detect_login_wall_contract(self) -> None:
+        apply_url = "https://techfetch.com/job-description/senior-dotnet-developer-j3630835"
+
+        def make_page(url: str, body: str = "Apply here", passwords: int = 0) -> object:
+            page = _make_page(title="Jobs", body_text=body, url=url)
+            body_locator = page.locator  # type: ignore[attr-defined]
+            page.locator = lambda sel: (  # type: ignore[attr-defined]
+                body_locator(sel) if sel == "body" else SimpleNamespace(count=lambda: passwords)
+            )
+            return page
+
+        class _BrokenPage:
+            @property
+            def url(self) -> str:
+                raise RuntimeError("page crashed")
+
+        # (case, page, is_wall)
+        cases = [
+            ("happy: TechFetch redirect", make_page("https://www.techfetch.com/js/js_login.aspx"), True),
+            ("happy: /login", make_page("https://x.example/login"), True),
+            ("happy: nested sign-in", make_page("https://x.example/account/sign-in"), True),
+            ("happy: signin with query", make_page("https://x.example/signin?next=/jobs/1"), True),
+            ("boundary: uppercase, trailing slash", make_page("https://x.example/Account/LogIn/"), True),
+            ("boundary: login directory", make_page("https://x.example/login/oauth/authorize"), True),
+            ("boundary: password form + sign in", make_page(apply_url, "Sign in to continue", 1), True),
+            ("boundary: password form, Polish", make_page(apply_url, "Zaloguj się, aby aplikować", 1), True),
+            ("boundary: password without wording", make_page(apply_url, "Choose a password", 1), False),
+            ("boundary: wording without password", make_page(apply_url, "Sign in or apply as guest"), False),
+            ("invalid: None page", None, False),
+            ("invalid: empty page", make_page("", ""), False),
+            ("invalid: page.url raises", _BrokenPage(), False),
+            ("guardrail: blog slug", make_page("https://x.example/blog/login-tips-for-devs"), False),
+            ("guardrail: oauth job slug", make_page("https://x.example/jobs/oauth-engineer-123"), False),
+            ("guardrail: signing slug", make_page("https://x.example/jobs/designer-signing-bonus"), False),
+            ("guardrail: login only in query", make_page("https://x.example/jobs/1?from=/login"), False),
+            ("guardrail: login only in host", make_page("https://login.example/jobs/1"), False),
+        ]
+        for case, page, is_wall in cases:
+            with self.subTest(case=case):
+                self.assertEqual(detect_login_wall(page, original_url=apply_url) is not None, is_wall)
+
+        with self.subTest(case="reason distinguishes a redirect from a direct login URL"):
+            login = "https://x.example/login"
+            self.assertIn("redirected", detect_login_wall(make_page(login), original_url=apply_url) or "")
+            self.assertNotIn("redirected", detect_login_wall(make_page(login), original_url=login) or "")
+
     def test_expand_remote_location_restrictions_and_arc_dev_runner_reject(self) -> None:
         with self.subTest(case="happy_path_clicks_collapsed_toggle"):
             clicks = {"n": 0}
@@ -1147,7 +1194,8 @@ class TestRunnerPerStepDeadListingRecheck(unittest.TestCase):
         with self.subTest(case="guardrail_cdp_context_never_closed"):
             res = self._run(banner_mode="from_step2", cdp=True)
             self.assertEqual(res["decision"], "needs_verification")
-            self.assertTrue(res["page"].closed)  # type: ignore[union-attr]
+            self.assertFalse(res["page"].closed)  # type: ignore[union-attr]  # User's own tab.
+            self.assertTrue(res["ctx"].pages[-1].closed)  # type: ignore[union-attr]  # Runner's tab.
             self.assertFalse(res["ctx"].closed)  # type: ignore[union-attr]
 
 

@@ -76,6 +76,7 @@ class AppConfig:
     vault_file_path: Path = DEFAULT_VAULT_FILE_PATH
     chrome_cdp_url: str = DEFAULT_CHROME_CDP_URL
     auto_launch_cdp_chrome: bool = DEFAULT_AUTO_LAUNCH_CDP_CHROME
+    blocked_domains: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.gemini_api_key.strip():
@@ -132,6 +133,7 @@ class AppConfig:
         discovery_providers: tuple[str, ...] | None = None,
         gemini_model: str | None = None,
         evaluate_only: bool = False,
+        blocked_domains: tuple[str, ...] | None = None,
     ) -> AppConfig:
         """Build configuration from .env / environment variables with optional CLI overrides."""
         from dotenv import load_dotenv
@@ -237,6 +239,11 @@ class AppConfig:
             chrome_cdp_url=os.getenv("CHROME_CDP_URL", DEFAULT_CHROME_CDP_URL).strip(),
             auto_launch_cdp_chrome=_parse_bool_env(
                 "AUTO_LAUNCH_CDP_CHROME", DEFAULT_AUTO_LAUNCH_CDP_CHROME
+            ),
+            blocked_domains=(
+                blocked_domains
+                if blocked_domains is not None
+                else _parse_csv_env("BLOCKED_DOMAINS", ())
             ),
         )
 

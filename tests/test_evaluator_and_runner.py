@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -860,6 +862,56 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
             self.assertFalse(summary.browser_launched)
             self.assertTrue(summary.evaluation.summary.startswith("listing page"))
             self.assertEqual(store.get_decision(opp), "reject")
+
+    def test_runner_skips_blocked_domains_without_evaluating_or_persisting(self) -> None:
+        blocked_opp = _make_opportunity("wwr", "https://www.weworkremotely.com/remote-jobs/1", "Python Dev")
+        next_round_opp = _make_opportunity("wwr2", "https://jobs.weworkremotely.com/2", "Rust Engineer")
+        lookalike = _make_opportunity("like", "https://notweworkremotely.com/3", "Data Architect")
+        no_url = _make_opportunity("manual", "", "Security Consultant")
+        low = OpportunityEvaluation(
+            fit_score=10, opportunity_type="software_engineer", should_apply=False, summary="No."
+        )
+        # (case, blocklist, expected evaluated ids, expected blocked)
+        cases = [
+            ("happy/guardrail", ("weworkremotely.com",), ["like", "manual"], 2),
+            ("boundary: empty blocklist", (), ["wwr", "like", "manual", "wwr2"], 0),
+        ]
+        for case, blocked_domains, evaluated_ids, blocked_count in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp_dir:
+                store = SeenOpportunityStore(Path(tmp_dir) / "seen.db")
+                evaluator = mock.Mock()
+                evaluator.evaluate.return_value = low
+                prefilter = mock.Mock()
+                prefilter.evaluate.return_value = SimpleNamespace(allowed=True, reason="")
+                runner = ApplicationRunner(
+                    config=AppConfig(
+                        gemini_api_key="test-key", blocked_domains=blocked_domains, max_rounds=2
+                    ),
+                    evaluator=evaluator,
+                    planner=None,  # type: ignore[arg-type]
+                    inspector=None,  # type: ignore[arg-type]
+                    executor=None,  # type: ignore[arg-type]
+                    notifier=_StubNotifier(),
+                    seen_store=store,
+                    prefilter=prefilter,
+                )
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    runner.run_all(
+                        [blocked_opp, lookalike, no_url],
+                        candidate_context=CandidateContext(profile=None, resume_text="Python"),
+                        next_round_provider=lambda _round: [next_round_opp],
+                    )
+                evaluated = [c.kwargs["opportunity"].id for c in evaluator.evaluate.call_args_list]
+                self.assertEqual(evaluated, evaluated_ids)
+                self.assertEqual(prefilter.evaluate.call_count, len(evaluated_ids))
+                self.assertEqual(store.count(), len(evaluated_ids))
+                self.assertIs(store.is_seen(blocked_opp), not blocked_domains)
+                stats = runner.last_run_stats
+                assert stats is not None
+                self.assertEqual(stats.blocked, blocked_count)
+                self.assertIn(f"Blocked: {blocked_count}", output.getvalue())
+                self.assertEqual(output.getvalue().count("[BLOCKED DOMAIN SKIP]"), blocked_count)
 
     def test_runner_stops_immediately_after_reaching_target_matches(self) -> None:
         opportunities = [

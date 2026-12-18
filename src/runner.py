@@ -18,10 +18,11 @@ from playwright.sync_api import sync_playwright
 
 from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
-from src.browser.form_planner import FormPlanner
+from src.browser.form_planner import FormPlanner, PlanningError
 from src.browser.page_status import (
     detect_expired_or_missing_listing,
     detect_login_wall,
+    detect_redirect_to_listing,
     detect_us_only_restriction,
     expand_remote_location_restrictions,
     is_signup_url,
@@ -88,6 +89,7 @@ class RunStats:
     needs_verification: int = 0
     blocked: int = 0
     nav_errors: int = 0
+    planner_errors: int = 0
 
 
 @dataclass
@@ -135,6 +137,7 @@ class ApplicationRunner:
         self._runner_pages: dict[int, Any] = {}
         # Domains where vault credentials were already filled during this run.
         self._login_attempted_domains: set[str] = set()
+        self._planner_errors: int = 0
 
     @property
     def last_run_stats(self) -> RunStats | None:
@@ -162,6 +165,7 @@ class ApplicationRunner:
         duplicates = 0
         blocked = 0
         nav_errors = 0
+        self._planner_errors = 0
         attempts = 0
         unprocessed = 0
         rounds_run = 1
@@ -375,6 +379,7 @@ class ApplicationRunner:
                 needs_verification=needs_verification,
                 blocked=blocked,
                 nav_errors=nav_errors,
+                planner_errors=self._planner_errors,
             )
             self._last_run_stats = stats
             _print_run_summary(stats)
@@ -594,7 +599,11 @@ class ApplicationRunner:
             page.wait_for_timeout(DEFAULT_PAGE_LOAD_WAIT_MS)
             _log_final_url(page, opportunity.apply_url)
 
-            dead_reason = detect_expired_or_missing_listing(page, response=nav_response)
+            dead_reason = detect_expired_or_missing_listing(
+                page, response=nav_response
+            ) or detect_redirect_to_listing(
+                apply_url=opportunity.apply_url, final_url=getattr(page, "url", "")
+            )
             if dead_reason is not None:
                 is_dead_listing = True
                 stop_reason = self._record_dead_listing(
@@ -665,16 +674,28 @@ class ApplicationRunner:
                 vault_has_creds = self._has_vault_credential(
                     getattr(page, "url", "") or opportunity.apply_url
                 )
-                plan = self._planner.plan_step(
-                    screenshot_bytes=screenshot_bytes,
-                    controls=controls,
-                    candidate_context=candidate_context,
-                    opportunity=opportunity,
-                    evaluation=evaluation,
-                    previous_steps=step_history,
-                    filled_fields_count=filled_fields_count,
-                    vault_has_credentials_for_domain=vault_has_creds,
-                )
+                try:
+                    plan = self._planner.plan_step(
+                        screenshot_bytes=screenshot_bytes,
+                        controls=controls,
+                        candidate_context=candidate_context,
+                        opportunity=opportunity,
+                        evaluation=evaluation,
+                        previous_steps=step_history,
+                        filled_fields_count=filled_fields_count,
+                        vault_has_credentials_for_domain=vault_has_creds,
+                    )
+                except PlanningError as exc:
+                    # Still a qualified match: leave the tab open so the user can finish the form.
+                    self._planner_errors += 1
+                    error_class = type(exc).__name__
+                    if exc.__cause__ is not None:
+                        error_class += f"({type(exc.__cause__).__name__})"
+                    message = f"[PLANNER ERROR] {opportunity.apply_url} {error_class}"
+                    logger.error(message)
+                    print(f"\n{message}")
+                    stop_reason = f"Form planning failed ({error_class}); fill in the form manually."
+                    break
                 print(f"\n--- Step {step_num}/{self._config.max_steps}: {plan.status_message} ---")
                 for action in plan.actions:
                     print(
@@ -723,7 +744,8 @@ class ApplicationRunner:
                     previous_pages=pages_before,
                 )
                 navigated = False
-                if switched_page is not page:
+                switched_tab = switched_page is not page
+                if switched_tab:
                     page = switched_page
                     if all(page is not tracked for tracked in session_pages):
                         session_pages.append(page)
@@ -740,6 +762,10 @@ class ApplicationRunner:
                 if navigated:
                     _log_final_url(page, opportunity.apply_url)
                     post_nav_dead = detect_expired_or_missing_listing(page)
+                    if post_nav_dead is None and switched_tab:
+                        post_nav_dead = detect_redirect_to_listing(
+                            apply_url=opportunity.apply_url, final_url=getattr(page, "url", "")
+                        )
                     if post_nav_dead is not None:
                         is_dead_listing = True
                         stop_reason = self._record_dead_listing(
@@ -1231,7 +1257,7 @@ def _print_evaluation_report(evaluation: OpportunityEvaluation, *, min_score: in
 
 def _print_run_summary(stats: RunStats) -> None:
     logger.info(
-        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d blocked=%d nav_errors=%d failed=%d unprocessed=%d",
+        "Run summary: stop_reason=%r rounds=%d evaluated=%d qualified=%d rejected=%d needs_verification=%d prefiltered=%d duplicates=%d blocked=%d nav_errors=%d planner_errors=%d failed=%d unprocessed=%d",
         stats.stop_reason,
         stats.rounds_run,
         stats.evaluated,
@@ -1242,6 +1268,7 @@ def _print_run_summary(stats: RunStats) -> None:
         stats.duplicates,
         stats.blocked,
         stats.nav_errors,
+        stats.planner_errors,
         stats.failed,
         stats.unprocessed,
     )
@@ -1254,6 +1281,7 @@ def _print_run_summary(stats: RunStats) -> None:
         f"Needs Verification: {stats.needs_verification} | "
         f"Pre-filtered: {stats.prefiltered} | Duplicates: {stats.duplicates} | "
         f"Blocked: {stats.blocked} | Nav Errors: {stats.nav_errors} | "
+        f"Planner Errors: {stats.planner_errors} | "
         f"Errors: {stats.failed} | Unprocessed: {stats.unprocessed})"
     )
     print(f"{'=' * 72}")

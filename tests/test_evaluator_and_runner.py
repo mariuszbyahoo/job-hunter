@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from src.browser.form_planner import FormPlanner, PlanningError
 from src.config import AppConfig
 from src.discovery.store import SeenOpportunityStore
 from src.evaluator import (
@@ -175,6 +176,56 @@ class TestEvaluatorRetriesAndRunnerIsolation(unittest.TestCase):
 
         self.assertEqual(client.models.call_count, 1)
         self.assertEqual(sleeps, [])
+
+    def test_http_timeouts_are_transient_and_retries_stay_bounded(self) -> None:
+        class ReadTimeout(Exception):
+            """Same class name as the httpx exception, which may carry an empty message."""
+
+        class TimeoutNotice(ReadTimeout):
+            pass
+
+        cases = [
+            ("happy: httpx-style ReadTimeout", ReadTimeout(), True),
+            ("happy: timed out message", RuntimeError("The read operation timed out"), True),
+            ("boundary: name starts with Timeout", TimeoutNotice(), True),
+            ("boundary: builtin TimeoutError", TimeoutError(), True),
+            ("invalid: empty generic error", RuntimeError(), False),
+            ("guardrail: permanent error", ValueError("API key not valid"), False),
+        ]
+        for case, exc, expected in cases:
+            with self.subTest(case=case):
+                self.assertIs(is_transient_api_error(exc), expected)
+
+        opp = _make_opportunity("opp_t", "https://example.com/t")
+        ctx = CandidateContext(profile=None, resume_text="Python")
+        for max_attempts in (1, 3):
+            with self.subTest(case="guardrail: evaluator gives up", max_attempts=max_attempts):
+                client, sleeps = _StubClient([ReadTimeout() for _ in range(10)]), []
+                evaluator = OpportunityEvaluator(
+                    client, max_attempts=max_attempts, sleep_fn=sleeps.append, clock_fn=lambda: 0.0,
+                    min_request_interval_seconds=0.0,
+                )  # type: ignore[arg-type]
+                with self.assertRaises(EvaluationError):
+                    evaluator.evaluate(opp, candidate_context=ctx, min_score=70)
+                self.assertEqual(client.models.call_count, max_attempts)
+                self.assertEqual(len(sleeps), max_attempts - 1)
+
+            with self.subTest(case="guardrail: planner gives up", max_attempts=max_attempts):
+                client, sleeps = _StubClient([ReadTimeout() for _ in range(10)]), []
+                planner = FormPlanner(
+                    client, max_attempts=max_attempts, sleep_fn=sleeps.append, clock_fn=lambda: 0.0,
+                    min_request_interval_seconds=0.0,
+                )  # type: ignore[arg-type]
+                with self.assertRaises(PlanningError):
+                    planner.plan_step(
+                        screenshot_bytes=b"png",
+                        controls=[],
+                        candidate_context=ctx,
+                        opportunity=opp,
+                        evaluation=OpportunityEvaluation.model_validate_json(_valid_eval_json()),
+                    )
+                self.assertEqual(client.models.call_count, max_attempts)
+                self.assertEqual(len(sleeps), max_attempts - 1)
 
     def test_respects_server_retry_delay_on_429_and_paces_consecutive_requests(self) -> None:
         self.assertAlmostEqual(

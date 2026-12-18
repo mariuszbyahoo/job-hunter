@@ -220,6 +220,46 @@ class TestCliHelpersAndMain(unittest.TestCase):
                 self.assertEqual(discovery_cls.call_args.kwargs["blocked_domains"], expected)
                 self.assertEqual(runner_cls.call_args.kwargs["config"].blocked_domains, expected)
 
+    def test_gemini_timeout_reaches_the_client_in_milliseconds(self) -> None:
+        # (case, env value, extra argv, expected milliseconds or None for exit code 1)
+        cases = [
+            ("happy: env value", "45", [], 45_000),
+            ("boundary: default", None, [], 90_000),
+            ("boundary: flag overrides env", "45", ["--gemini-timeout", "7.5"], 7_500),
+            ("invalid: flag below minimum", None, ["--gemini-timeout", "1"], None),
+            ("guardrail: zero cannot disable the timeout", "0", [], None),
+        ]
+        for case, env_value, extra, expected_ms in cases:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp_dir:
+                root = Path(tmp_dir)
+                cand_json = root / "candidate.json"
+                cand_json.write_text(
+                    json.dumps({"full_name": "Alex", "email": "alex@example.com"}), encoding="utf-8"
+                )
+                env = {"GEMINI_API_KEY": "test-key"}
+                if env_value is not None:
+                    env["GEMINI_HTTP_TIMEOUT_SECONDS"] = env_value
+                with (
+                    mock.patch.dict("os.environ", env, clear=True),
+                    mock.patch("dotenv.load_dotenv"),
+                    mock.patch.object(CLI.Path, "cwd", return_value=root),
+                    mock.patch.object(CLI.genai, "Client") as client_cls,
+                    mock.patch.object(CLI, "OpportunityDiscovery") as discovery_cls,
+                    mock.patch.object(CLI, "ApplicationRunner"),
+                ):
+                    discovery_cls.return_value.discover.return_value = DiscoveryResult(
+                        opportunities=[Opportunity("1", "Dev", "Org", "https://example.com/1", "Desc")]
+                    )
+                    argv = ["--discover", "--providers", "remotive", "--candidate-json", str(cand_json)]
+                    argv += ["--seen-db", str(root / "seen.db"), "--log-dir", str(root / "logs"), *extra]
+                    exit_code = CLI.main(argv)
+                if expected_ms is None:
+                    self.assertEqual(exit_code, 1)
+                    client_cls.assert_not_called()
+                else:
+                    self.assertEqual(exit_code, 0)
+                    self.assertEqual(client_cls.call_args.kwargs["http_options"].timeout, expected_ms)
+
     def test_main_handles_manual_opportunities_opportunity_id_and_errors(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)

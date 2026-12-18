@@ -77,7 +77,11 @@ class EvaluationError(RuntimeError):
 
 
 def is_transient_api_error(exc: Exception) -> bool:
-    """Return True when an exception indicates a retryable Gemini API error (e.g., 503/429)."""
+    """Return True when an exception indicates a retryable Gemini API error (503/429 or a timeout)."""
+    # Timeout exceptions can carry an empty message, so the class name is checked too.
+    if "Timeout" in type(exc).__name__:
+        return True
+
     for attr in ("code", "status_code"):
         status = getattr(exc, attr, None)
         if isinstance(status, int) and status in _TRANSIENT_HTTP_CODES:

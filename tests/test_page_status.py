@@ -11,6 +11,7 @@ from unittest import mock
 from src.browser.page_status import (
     detect_expired_or_missing_listing,
     detect_login_wall,
+    detect_redirect_to_listing,
     detect_us_only_restriction,
     expand_remote_location_restrictions,
     is_signup_url,
@@ -739,6 +740,59 @@ class TestRunnerNeedsVerificationFlow(unittest.TestCase):
                     self.assertEqual(runner._open_handoff_tabs, 0)
                     for tracked_page in pages:
                         self.assertTrue(tracked_page.closed)
+
+    def test_detect_redirect_to_listing_contract(self) -> None:
+        himalayas = "https://himalayas.app/companies/commandlink/jobs/solutions-engineer-8417919408"
+        job = "https://x.example/jobs/123"
+        greenhouse = "https://boards.greenhouse.io/acme/jobs/4123456"
+        # (case, apply_url, final_url, expected path in the reason or None)
+        cases = [
+            ("happy: Himalayas evidence", himalayas, "https://himalayas.app/jobs", "/jobs"),
+            ("happy: site root", job, "https://x.example/", "/"),
+            ("happy: root without slash", job, "https://x.example", "/"),
+            ("happy: careers with query", job, "https://x.example/careers/?expired=1", "/careers/"),
+            ("happy: search", job, "https://x.example/search?q=net", "/search"),
+            ("happy: remote-jobs, uppercase", job, "https://x.example/Remote-Jobs", "/Remote-Jobs"),
+            (
+                "happy: known board list page",
+                "https://builtin.com/job/senior-net-engineer-full-stack/12874730",
+                "https://builtin.com/jobs/remote/dev-engineering/c-sharp",
+                "/jobs/remote/dev-engineering/c-sharp",
+            ),
+            ("happy: depth-1 ancestor", greenhouse, "https://boards.greenhouse.io/acme?error=true", "/acme"),
+            ("boundary: depth-2 ancestor", "https://x.example/a/b/c", "https://x.example/a/b", None),
+            ("boundary: unchanged", job, job, None),
+            ("boundary: apply form below the job", job, f"{job}/apply", None),
+            ("boundary: ref added", job, f"{job}?ref=feed", None),
+            ("boundary: other query added", job, f"{job}?step=2", None),
+            ("boundary: fragment added", job, f"{job}#apply", None),
+            ("boundary: trailing slash", job, f"{job}/", None),
+            ("boundary: list URL opened on purpose", "https://x.example/jobs", "https://x.example/jobs/?p=1", None),
+            (
+                "boundary: www added (from logs)",
+                "https://collective.work/jobs/en/senior-c-software-developer-freelance-nsxx",
+                "https://www.collective.work/jobs/en/senior-c-software-developer-freelance-nsxx",
+                None,
+            ),
+            (
+                "boundary: moved to a deeper job page (from logs)",
+                "https://9am.works/jobs/net-developer-c-apis-contract-job_contractoruk_569529",
+                "https://nova.9am.works/jobs/net-developer-c-apis-contract-bce0f91b-298e-5d4d-dc9c-134954cd1154",
+                None,
+            ),
+            ("invalid: empty final", job, "", None),
+            ("invalid: empty apply", "", "https://x.example/jobs", None),
+            ("invalid: malformed final", job, "https://[bad/jobs", None),
+            ("invalid: malformed apply", "https://[bad/jobs/1", "https://x.example/jobs", None),
+            ("invalid: blank tab", job, "about:blank", None),
+            ("guardrail: embedded job keeps its id", greenhouse, "https://acme.example/careers?gh_jid=4123456", None),
+            ("guardrail: other job id is still a list", greenhouse, "https://acme.example/careers?page=9999", "/careers"),
+            ("guardrail: segment prefix is no ancestor", "https://x.example/jobs-it/1", "https://x.example/jobs-i", None),
+        ]
+        for case, apply_url, final_url, path in cases:
+            with self.subTest(case=case):
+                reason = detect_redirect_to_listing(apply_url=apply_url, final_url=final_url)
+                self.assertEqual(reason, None if path is None else f"redirected to listing ({path})")
 
     def test_detect_login_wall_contract(self) -> None:
         apply_url = "https://techfetch.com/job-description/senior-dotnet-developer-j3630835"

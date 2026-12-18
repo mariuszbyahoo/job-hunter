@@ -15,6 +15,8 @@ DEFAULT_MAX_ROUNDS = 4
 DEFAULT_MAX_PAGES = 3
 DEFAULT_MAX_RESULTS = 50
 DEFAULT_MIN_REQUEST_INTERVAL_SECONDS = 4.5
+DEFAULT_GEMINI_HTTP_TIMEOUT_SECONDS = 90.0
+MIN_GEMINI_HTTP_TIMEOUT_SECONDS = 5.0
 DEFAULT_EVALUATION_TEMPERATURE = 0.15
 DEFAULT_PLANNER_TEMPERATURE = 0.15
 
@@ -77,6 +79,7 @@ class AppConfig:
     chrome_cdp_url: str = DEFAULT_CHROME_CDP_URL
     auto_launch_cdp_chrome: bool = DEFAULT_AUTO_LAUNCH_CDP_CHROME
     blocked_domains: tuple[str, ...] = ()
+    gemini_http_timeout_seconds: float = DEFAULT_GEMINI_HTTP_TIMEOUT_SECONDS
 
     def __post_init__(self) -> None:
         if not self.gemini_api_key.strip():
@@ -110,6 +113,12 @@ class AppConfig:
                 "min_request_interval_seconds must be >= 0, "
                 f"got {self.min_request_interval_seconds}."
             )
+        # The chained comparison also rejects NaN and infinity, which would disable the timeout.
+        if not MIN_GEMINI_HTTP_TIMEOUT_SECONDS <= self.gemini_http_timeout_seconds < float("inf"):
+            raise ConfigurationError(
+                "gemini_http_timeout_seconds must be a finite number >= "
+                f"{MIN_GEMINI_HTTP_TIMEOUT_SECONDS:g}, got {self.gemini_http_timeout_seconds}."
+            )
 
     @classmethod
     def from_env(
@@ -134,6 +143,7 @@ class AppConfig:
         gemini_model: str | None = None,
         evaluate_only: bool = False,
         blocked_domains: tuple[str, ...] | None = None,
+        gemini_http_timeout_seconds: float | None = None,
     ) -> AppConfig:
         """Build configuration from .env / environment variables with optional CLI overrides."""
         from dotenv import load_dotenv
@@ -244,6 +254,13 @@ class AppConfig:
                 blocked_domains
                 if blocked_domains is not None
                 else _parse_csv_env("BLOCKED_DOMAINS", ())
+            ),
+            gemini_http_timeout_seconds=(
+                gemini_http_timeout_seconds
+                if gemini_http_timeout_seconds is not None
+                else _parse_float_env(
+                    "GEMINI_HTTP_TIMEOUT_SECONDS", DEFAULT_GEMINI_HTTP_TIMEOUT_SECONDS
+                )
             ),
         )
 

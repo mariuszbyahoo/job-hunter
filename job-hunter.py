@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from google import genai
+from google.genai import types as genai_types
 
 from src.browser.dom_inspector import DomInspector
 from src.browser.form_executor import FormExecutor
@@ -237,6 +238,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     runtime_group.add_argument(
+        "--gemini-timeout",
+        type=float,
+        default=None,
+        help="Seconds to wait for each Gemini HTTP request, at least 5 (default: 90).",
+    )
+    runtime_group.add_argument(
         "--evaluate-only",
         action="store_true",
         help="Evaluate opportunities and print structured reports without launching Chromium.",
@@ -451,6 +458,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             gemini_model=args.model,
             evaluate_only=args.evaluate_only,
             blocked_domains=cli_blocked_domains,
+            gemini_http_timeout_seconds=args.gemini_timeout,
         )
 
         candidate_context = CandidateLoader(search_dir=Path.cwd()).load(
@@ -554,7 +562,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 0
 
-        client = genai.Client(api_key=config.gemini_api_key)
+        # Without a timeout the SDK waits forever. HttpOptions.timeout is in milliseconds.
+        client = genai.Client(
+            api_key=config.gemini_api_key,
+            http_options=genai_types.HttpOptions(
+                timeout=int(config.gemini_http_timeout_seconds * 1000)
+            ),
+        )
         next_round_provider = None
         if use_autonomous_discovery and web_search_provider is not None and config.max_rounds > 1:
             expander = QueryExpander(

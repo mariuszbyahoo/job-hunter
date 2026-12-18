@@ -109,6 +109,37 @@ class TestAppConfig(unittest.TestCase):
             ):
                 self.assertEqual(AppConfig.from_env(blocked_domains=override).blocked_domains, expected)
 
+    def test_gemini_http_timeout_from_env_and_override(self) -> None:
+        # (case, env value, override, expected seconds or None for ConfigurationError)
+        cases = [
+            ("happy: env value", "45", None, 45.0),
+            ("boundary: default", None, None, 90.0),
+            ("boundary: blank env uses default", "  ", None, 90.0),
+            ("boundary: minimum", "5", None, 5.0),
+            ("boundary: override wins", "45", 120.0, 120.0),
+            ("invalid: below minimum", "4.9", None, None),
+            ("invalid: negative", "-1", None, None),
+            ("invalid: not a number", "soon", None, None),
+            ("invalid: override below minimum", None, 0.0, None),
+            ("guardrail: nan cannot disable the timeout", "nan", None, None),
+            ("guardrail: inf cannot disable the timeout", "inf", None, None),
+        ]
+        for case, env_value, override, expected in cases:
+            env = {"GEMINI_API_KEY": "k"}
+            if env_value is not None:
+                env["GEMINI_HTTP_TIMEOUT_SECONDS"] = env_value
+            with (
+                self.subTest(case=case),
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch("dotenv.load_dotenv"),
+            ):
+                if expected is None:
+                    with self.assertRaises(ConfigurationError):
+                        AppConfig.from_env(gemini_http_timeout_seconds=override)
+                else:
+                    config = AppConfig.from_env(gemini_http_timeout_seconds=override)
+                    self.assertEqual(config.gemini_http_timeout_seconds, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

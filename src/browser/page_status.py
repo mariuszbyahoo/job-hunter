@@ -5,8 +5,10 @@ from __future__ import annotations
 import html
 import re
 import unicodedata
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
+from src.discovery.base import normalize_opportunity_url
+from src.discovery.search_provider import is_job_board_listing_url
 from src.prefilter import US_WORK_AUTH_RESTRICTION_PATTERNS
 
 DEAD_HTTP_STATUS_CODES: frozenset[int] = frozenset({404, 410})
@@ -186,6 +188,47 @@ def detect_us_only_restriction(page: object) -> str | None:
         match = pattern.search(norm_body)
         if match is not None:
             return f"US-only/work-authorization restriction matched ({match.group(0)!r})"
+    return None
+
+
+_SHALLOW_LIST_PATHS: frozenset[str] = frozenset(
+    {"", "/jobs", "/careers", "/search", "/remote-jobs"}
+)
+_JOB_ID_RE = re.compile(r"\d{4,}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def detect_redirect_to_listing(*, apply_url: str, final_url: str) -> str | None:
+    """Return a reason if a job URL ended on a list or home page, which means it was removed.
+
+    Embedded postings that keep the job ID in the query (``/careers?gh_jid=<id>``) are not
+    treated as list pages.
+    """
+    try:
+        if normalize_opportunity_url(apply_url) == normalize_opportunity_url(final_url):
+            return None
+        apply_parts, final_parts = urlsplit(apply_url.strip()), urlsplit(final_url.strip())
+        if not apply_parts.hostname or not final_parts.hostname:
+            return None
+    except ValueError:
+        return None
+
+    apply_path = apply_parts.path.rstrip("/").lower()
+    final_path = final_parts.path.rstrip("/").lower()
+    if final_path == apply_path:
+        return None
+    if any(
+        _JOB_ID_RE.fullmatch(value) and value.lower() in apply_path
+        for _key, value in parse_qsl(final_parts.query)
+    ):
+        return None
+
+    is_top_level_ancestor = final_path.count("/") <= 1 and apply_path.startswith(f"{final_path}/")
+    if (
+        final_path in _SHALLOW_LIST_PATHS
+        or is_top_level_ancestor
+        or is_job_board_listing_url(final_url)
+    ):
+        return f"redirected to listing ({final_parts.path or '/'})"
     return None
 
 

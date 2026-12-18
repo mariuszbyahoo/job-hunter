@@ -13,6 +13,7 @@ from unittest import mock
 from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
+from src.browser.form_planner import PlanningError
 from src.config import AppConfig
 from src.discovery.store import SeenOpportunityStore
 from src.models import CandidateContext, Opportunity
@@ -128,10 +129,14 @@ class _RunnerCase(unittest.TestCase):
         execute=None,
         vault: object | None = None,
         urls: tuple[str, ...] = (APPLY_URL,),
+        plan_step=None,
     ) -> SimpleNamespace:
         self._runs += 1
         planner = mock.Mock()
         planner.plan_step.return_value = SimpleNamespace(actions=[], status_message="Ready")
+        planner.plan_step.side_effect = plan_step
+        inspector = mock.Mock()
+        inspector.collect_controls.side_effect = lambda p: ([SimpleNamespace(field_id="f_0")], {0: p})
         executor = SimpleNamespace(active_page=None)
         executor.execute = execute or (lambda **_kw: _execution_result())
         chromium = (
@@ -160,9 +165,7 @@ class _RunnerCase(unittest.TestCase):
                 )
             ),
             planner=planner,
-            inspector=SimpleNamespace(  # type: ignore[arg-type]
-                collect_controls=lambda p: ([SimpleNamespace(field_id="f_0")], {0: p})
-            ),
+            inspector=inspector,
             executor=executor,  # type: ignore[arg-type]
             notifier=notifier,
             seen_store=store,
@@ -195,6 +198,7 @@ class _RunnerCase(unittest.TestCase):
             summaries=summaries,
             error=error,
             planner=planner,
+            inspector=inspector,
             notifier=notifier,
             stats=runner.last_run_stats,
             decision=store.get_decision(opportunities[0]),
@@ -594,6 +598,129 @@ class TestRunnerNavigationIsolation(_RunnerCase):
             with self.assertRaises(PlaywrightError):
                 self.run_one(context, urls=self.URLS)
             self.assert_untouched(user_tab)
+
+
+class TestRunnerRedirectToListing(_RunnerCase):
+    def test_redirected_listing_needs_verification_without_planning(self) -> None:
+        himalayas = "https://himalayas.app/companies/commandlink/jobs/solutions-engineer-8417919408"
+        list_url = "https://himalayas.app/jobs?token=query-secret"
+        with (
+            self.subTest(case="happy/guardrail: initial navigation"),
+            mock.patch("src.runner.expand_remote_location_restrictions") as expand,
+        ):
+            user_tab, own = _FakePage(), _FakePage(final_url=list_url)
+            context = _FakeContext([user_tab], [own])
+            result = self.run_one(context, urls=(himalayas,))
+            self.assertEqual(result.decision, "needs_verification")
+            self.assertTrue(result.summaries[0].needs_verification)
+            self.assertIn("redirected to listing (/jobs)", result.summaries[0].stop_reason)
+            self.assertNotIn("query-secret", result.summaries[0].stop_reason)
+            result.planner.plan_step.assert_not_called()
+            result.inspector.collect_controls.assert_not_called()
+            result.notifier.notify.assert_not_called()
+            expand.assert_not_called()
+            self.assertEqual(own.close_calls, 1)
+            self.assert_untouched(user_tab)
+            self.assertEqual(context.close_calls, 0)
+
+        with self.subTest(case="boundary/guardrail: after a tab switch"):
+            user_tab, own = _FakePage(), _FakePage()
+            context = _FakeContext([user_tab], [own])
+            popup = _FakePage(url=list_url, opener=own)
+
+            def execute(**_kw):
+                context.pages.append(popup)
+                return _execution_result(should_stop=False, actions=("click(f_0)",))
+
+            result = self.run_one(context, execute=execute)
+            self.assertEqual(result.decision, "needs_verification")
+            self.assertEqual(result.planner.plan_step.call_count, 1)
+            self.assertEqual(result.inspector.collect_controls.call_count, 1)
+            self.assertEqual([own.close_calls, popup.close_calls], [1, 1])
+            self.assert_untouched(user_tab)
+
+        with self.subTest(case="boundary: harmless redirect continues"):
+            own = _FakePage(final_url=f"{APPLY_URL}/?ref=feed")
+            result = self.run_one(_FakeContext([], [own]))
+            self.assertEqual(result.decision, "pass")
+            result.planner.plan_step.assert_called_once()
+
+        with self.subTest(case="invalid: unreadable final URL continues"):
+            own = _FakePage(final_url="about:blank")
+            self.assertEqual(self.run_one(_FakeContext([], [own])).decision, "pass")
+
+
+class TestRunnerPlannerIsolation(_RunnerCase):
+    URLS = (APPLY_URL, "https://two.example/jobs/2", "https://three.example/jobs/3")
+
+    @staticmethod
+    def _planning_error() -> PlanningError:
+        class ReadTimeout(Exception):
+            pass
+
+        error = PlanningError("Gemini failed: prompt=PROMPT-TEXT password=vault-pass")
+        error.__cause__ = ReadTimeout("PROMPT-TEXT")
+        return error
+
+    def test_planner_errors_hand_the_tab_over_and_continue(self) -> None:
+        ready = SimpleNamespace(actions=[], status_message="Ready")
+        fill = SimpleNamespace(actions=[], status_message="Filling")
+        # (case, planner outcomes, executor stops per step, expected planner errors, expected actions on item 1)
+        cases = [
+            ("happy: item 1 of 3 fails", [self._planning_error(), ready, ready], [True, True], 1, ()),
+            ("boundary: every item fails", [self._planning_error() for _ in range(3)], [], 3, ()),
+            (
+                "boundary: last step fails after some fills",
+                [fill, fill, fill, self._planning_error(), ready, ready],
+                [False, False, False, True, True],
+                1,
+                ("fill(f_0)",) * 3,
+            ),
+            ("boundary: no errors", [ready] * 3, [True] * 3, 0, ("fill(f_0)",)),
+        ]
+        for case, outcomes, stops, planner_errors, first_actions in cases:
+            with self.subTest(case=case), self.assertLogs("src.runner", "INFO") as logs:
+                user_tab, pages = _FakePage(), [_FakePage() for _ in range(3)]
+                context = _FakeContext([user_tab], pages)
+                remaining = iter(stops)
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = self.run_one(
+                        context,
+                        urls=self.URLS,
+                        plan_step=outcomes,
+                        execute=lambda **_kw: _execution_result(
+                            should_stop=next(remaining), actions=("fill(f_0)",)
+                        ),
+                    )
+                self.assertIsNone(result.error)
+                self.assertEqual(result.decisions, ["pass"] * 3)
+                self.assertEqual(result.stats.planner_errors, planner_errors)
+                self.assertEqual(result.stats.qualified, 3)
+                self.assertIn(f"Planner Errors: {planner_errors}", output.getvalue())
+                self.assertEqual(result.notifier.notify.call_count, 3)
+                self.assertEqual(result.summaries[0].executed_actions, first_actions)
+                self.assertEqual([p.close_calls for p in pages], [0, 0, 0])
+                self.assert_untouched(user_tab)
+                self.assertEqual(context.close_calls, 0)
+                error_lines = [line for line in logs.output if "[PLANNER ERROR]" in line]
+                self.assertEqual(len(error_lines), planner_errors)
+                for line in error_lines:
+                    self.assertTrue(line.endswith(" PlanningError(ReadTimeout)"), line)
+                for secret in ("PROMPT-TEXT", "vault-pass"):
+                    self.assertNotIn(secret, "\n".join(logs.output) + output.getvalue())
+                    self.assertNotIn(secret, " ".join(s.stop_reason for s in result.summaries))
+
+        with self.subTest(case="invalid: a Playwright error keeps the navigation path"):
+            pages = [_FakePage(), _FakePage()]
+            result = self.run_one(
+                _FakeContext([], pages),
+                urls=self.URLS[:2],
+                plan_step=[PlaywrightError("Target closed"), ready],
+            )
+            self.assertEqual(result.decisions, [None, "pass"])
+            self.assertEqual((result.stats.nav_errors, result.stats.planner_errors), (1, 0))
+            self.assertEqual([p.close_calls for p in pages], [1, 0])
 
 
 if __name__ == "__main__":

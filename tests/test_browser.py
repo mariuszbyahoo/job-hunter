@@ -461,13 +461,13 @@ class TestFormPlanner(unittest.TestCase):
                 self.assertNotIn("AIzaSySecretKey12345678901234567890", prompt)
 
     def test_domain_playbook_section_keeps_newest_notes(self) -> None:
-        apply_url = "https://insitu.wd1.myworkdayjobs.com/en-US/Careers/job/1"
+        apply_url = "https://acme.wd1.myworkdayjobs.com/en-US/Careers/job/1"
         with tempfile.TemporaryDirectory() as tmp_dir:
             playbook_path = Path(tmp_dir) / "domain_playbooks.json"
 
             def _write(notes: list[str]) -> None:
                 playbook_path.write_text(
-                    json.dumps({"insitu.wd1.myworkdayjobs.com": {"requires_login": True, "notes": notes}}),
+                    json.dumps({"acme.wd1.myworkdayjobs.com": {"requires_login": True, "notes": notes}}),
                     encoding="utf-8",
                 )
 

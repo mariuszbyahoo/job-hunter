@@ -1,0 +1,46 @@
+name: job-hunter
+project_root: .
+logs_dir: logs
+state_db_path: .cache/seen_opportunities.db
+docs_path: docs/SYSTEM_REFERENCE.md
+max_log_files: 5
+rag_collection_name: job_hunter_dev
+rag_include_dirs:
+  - src
+  - tests
+rag_include_files:
+  - docs/SYSTEM_REFERENCE.md
+  - AGENTS.md
+allowed_sql_presets:
+  decision_counts: >-
+    SELECT COALESCE(last_decision, 'unknown') AS decision,
+           COUNT(*) AS total,
+           ROUND(AVG(last_fit_score), 1) AS avg_fit_score
+    FROM seen_opportunities
+    GROUP BY last_decision
+    ORDER BY total DESC
+  borderline_scores: >-
+    SELECT opportunity_id,
+           source_name,
+           organization,
+           title,
+           last_fit_score,
+           last_decision,
+           normalized_url,
+           last_seen_at
+    FROM seen_opportunities
+    WHERE last_fit_score BETWEEN 60 AND 75
+    ORDER BY last_fit_score DESC, last_seen_at DESC
+    LIMIT 25
+  recent_needs_verification: >-
+    SELECT opportunity_id,
+           source_name,
+           organization,
+           title,
+           last_fit_score,
+           normalized_url,
+           last_seen_at
+    FROM seen_opportunities
+    WHERE last_decision = 'needs_verification'
+    ORDER BY last_seen_at DESC
+    LIMIT 25
